@@ -2,15 +2,20 @@
 
 Pick a date range, find your invoice emails in Gmail, and save all their attachments (PDF, XML e-invoices, Excel, Word, and more) into tidy monthly folders on your computer.
 
-No coding or installation needed: it's a single `.exe` file.
+> **This is the Google sign-in version** (`oauth` branch). It has read-only access to your mail, and you run it from source: there is no `.exe` for it. The [releases](https://github.com/nemoneverfound/email-tools/releases/latest) are built from the [App Password version](https://github.com/nemoneverfound/email-tools), which is quicker to set up.
 
 ![screenshot](docs/img/app.png)
 
 ## Quick start
 
-1. **Download** `InvoiceDownloader.exe` from the [Releases page](https://github.com/dungnd19/email-tools/releases/latest).
+1. **Get the app**: install [Python 3.12](https://www.python.org/downloads/) or newer (tick **Add python.exe to PATH**). Then [download this branch as a ZIP](https://github.com/nemoneverfound/email-tools/archive/refs/heads/oauth.zip), unzip it, open a terminal in that folder and run:
+
+   ```
+   pip install -r requirements.txt
+   python invoice_dl.py
+   ```
 2. **Connect Google (one time, about 10 minutes)**: follow [docs/SETUP_GOOGLE.md](docs/SETUP_GOOGLE.md). You end up with a file called `credentials.json`.
-3. **Use it**: double-click `InvoiceDownloader.exe` → pick **From** and **To** dates → **Search** → **Download selected** → **Open folder**.
+3. **Use it**: run `python invoice_dl.py` → pick **From** and **To** dates → **Search** → **Download selected** → **Open folder**.
 
 The first time you click Search, the app asks for your `credentials.json` and opens your browser so you can sign in to Google. After that it remembers you.
 
@@ -54,5 +59,3 @@ pip install -r requirements.txt
 python invoice_dl.py            # run the app
 python invoice_dl.py --selftest # quick logic checks
 ```
-
-Pushing a tag such as `v1.0.0` makes GitHub Actions build `InvoiceDownloader.exe` and attach it to a Release.

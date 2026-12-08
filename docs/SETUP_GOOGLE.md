@@ -85,8 +85,7 @@ You'll need: a computer browser, and the Google account that receives the invoic
 
 ## Step 7: Connect the app
 
-1. Double-click **InvoiceDownloader.exe**.
-   - If Windows says *"Windows protected your PC"*, click **More info** → **Run anyway**. (The app isn't signed with a paid certificate.)
+1. Start the app: `python invoice_dl.py` (see the [README](../README.md#quick-start)).
 2. Click **🔍 Search**. The app asks for your credentials file → choose `credentials.json`.
 3. Your browser opens. Choose your Google account.
 4. You'll see **"Google hasn't verified this app"**. That's expected: it's *your own* app, which you just created. Click **Continue** (or **Advanced → Go to Invoice Downloader (unsafe)**).

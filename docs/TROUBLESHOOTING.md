@@ -1,10 +1,7 @@
 # Troubleshooting
 
-### "Windows protected your PC"
-The app isn't signed with a paid certificate, so Windows warns about it. Click **More info** → **Run anyway**.
-
-### My antivirus deleted or blocked the app
-Some antivirus programs distrust apps packed with PyInstaller. Add an exception for `InvoiceDownloader.exe`, or download it again from the official [Releases page](https://github.com/dungnd19/email-tools/releases).
+### `python` is not recognised, or a module is missing
+Install Python again with **Add python.exe to PATH** ticked, then run `pip install -r requirements.txt` in the app's folder.
 
 ### "Access blocked: Invoice Downloader has not completed the Google verification process" / `access_denied`
 Your email isn't on the test-user list. Do [Step 4 of the setup](SETUP_GOOGLE.md#step-4-add-yourself-as-a-test-user-only-if-you-chose-external) and add the exact Gmail address you're signing in with.
