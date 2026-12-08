@@ -6,17 +6,27 @@ import json
 import os
 import re
 import shutil
+import ssl
 import sys
 import threading
+import webbrowser
 from email.utils import parseaddr
 from pathlib import Path
 
 APP_DIR = Path(os.environ.get("APPDATA", Path.home())) / "InvoiceDownloader"
-CRED_FILE = APP_DIR / "credentials.json"
-TOKEN_FILE = APP_DIR / "token.json"
 SETTINGS_FILE = APP_DIR / "settings.json"
+CRED_FILE = APP_DIR / "credentials.json"
+TOKEN_FILE = APP_DIR / "token.json"  # where version 1 kept the sign-in as plain text
 SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
+KEYRING_SERVICE = "InvoiceDownloader-Google"  # entries in Windows Credential Manager
+TOKEN_ENTRY, ADDRESS_ENTRY = "refresh-token", "address"
+GUIDE_URL = "https://github.com/nemoneverfound/email-tools/blob/oauth/docs/SETUP_GOOGLE.md"
+PERMISSIONS_URL = "https://myaccount.google.com/permissions"
+PRIVACY_NOTE = ("The app can only read your email. It cannot send, delete or change anything. "
+                "Your sign-in is stored in Windows Credential Manager.")
+ACCENT, MUTED, BORDER, DANGER = "#005fb8", "#6b6b6b", "#d6d6d6", "#c42b1c"
 INDEX_NAME = "downloaded.csv"
+INDEX_COLUMNS = ["date", "sender", "subject", "file", "gmail_id", "gmail_msgid"]
 
 FILE_GROUPS = {
     "PDF": ["pdf"],
@@ -27,6 +37,9 @@ FILE_GROUPS = {
     "Archives (zip, rar)": ["zip", "rar", "7z"],
     "Images": ["jpg", "jpeg", "png", "heic", "tif", "tiff"],
 }
+
+MATCH_CHOICES = {"or": "any", "and": "all"}  # what the screen shows -> what settings.json stores
+SHORT_NAMES = {"E-invoice XML": "XML", "Archives (zip, rar)": "ZIP/RAR"}
 
 
 def documents_dir():
@@ -59,6 +72,10 @@ def load_settings():
 
 def save_settings(s):
     APP_DIR.mkdir(parents=True, exist_ok=True)
+    try:  # keep what the App Password version stores in the same file
+        s = {**json.loads(SETTINGS_FILE.read_text(encoding="utf-8")), **s}
+    except Exception:
+        pass
     SETTINGS_FILE.write_text(json.dumps(s, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
@@ -68,6 +85,10 @@ def extensions(s):
     exts = {e for g in s["groups"] for e in FILE_GROUPS.get(g, [])}
     exts |= {e.strip(". ").lower() for e in re.split(r"[,\s]+", s["other_ext"]) if e.strip(". ")}
     return exts
+
+
+def split_list(text):
+    return [x.strip() for x in re.split(r"[,;\n]+", text) if x.strip()]
 
 
 def ext_allowed(name, exts):
@@ -106,31 +127,73 @@ def unique_path(p):
     return out
 
 
-# ---------- Gmail ----------
+# ---------- Gmail API ----------
 
-def gmail_service():
-    from google.auth.transport.requests import Request
-    from google.oauth2.credentials import Credentials
+class MailError(Exception):
+    """An error whose text is already written for the user."""
+
+
+class LoginError(MailError):
+    """The user has to sign in again."""
+
+
+def client_config(path):
+    """Return the "installed" section of a credentials.json, or explain what is wrong with the file."""
+    try:
+        info = json.loads(Path(path).read_text(encoding="utf-8-sig"))["installed"]
+        assert info["client_id"] and info["client_secret"] and info["token_uri"]
+    except Exception:
+        raise MailError("That is not a Desktop app credentials file.\n"
+                        "In Google Cloud, create a client of type Desktop app and download its JSON.") from None
+    return info
+
+
+def google_sign_in():
+    """Open Google's sign-in page in the browser and wait for the answer. Returns credentials."""
     from google_auth_oauthlib.flow import InstalledAppFlow
-    from googleapiclient.discovery import build
+    flow = InstalledAppFlow.from_client_secrets_file(str(CRED_FILE), SCOPES)
+    try:
+        return flow.run_local_server(
+            host="127.0.0.1", port=0, timeout_seconds=300, authorization_prompt_message="",
+            success_message="Signed in. You can close this tab and go back to Invoice Downloader.",
+            prompt="select_account")  # so that "Sign out" can lead to a different account
+    except Warning as e:  # oauthlib: the permissions granted differ from the ones asked for
+        raise LoginError("Allow the app to read your email: tick that box on Google's page.") from e
 
-    creds = Credentials.from_authorized_user_file(str(TOKEN_FILE), SCOPES) if TOKEN_FILE.exists() else None
-    if creds and creds.expired and creds.refresh_token:
-        try:
-            creds.refresh(Request())
-        except Exception:  # e.g. invalid_grant after 7 days in Google "Testing" mode
-            creds = None
-    if not creds or not creds.valid:
-        creds = InstalledAppFlow.from_client_secrets_file(str(CRED_FILE), SCOPES).run_local_server(port=0)
-    TOKEN_FILE.write_text(creds.to_json(), encoding="utf-8")
+
+def stored_credentials(token):
+    from google.oauth2.credentials import Credentials
+    info = client_config(CRED_FILE)
+    return Credentials(None, refresh_token=token, token_uri=info["token_uri"], client_id=info["client_id"],
+                       client_secret=info["client_secret"], scopes=SCOPES)
+
+
+def gmail_service(creds):
+    from googleapiclient.discovery import build
     return build("gmail", "v1", credentials=creds, cache_discovery=False)
+
+
+def refreshed_service(token):
+    """A Gmail connection from the stored sign-in. Raises LoginError if Google no longer accepts it."""
+    from google.auth.exceptions import RefreshError
+    from google.auth.transport.requests import Request
+    if not token:
+        raise LoginError("Sign in with Google to continue.")
+    creds = stored_credentials(token)
+    try:
+        creds.refresh(Request())
+    except RefreshError as e:
+        if any(word in str(e) for word in ("invalid_grant", "invalid_client", "deleted_client")):
+            raise LoginError("Google ended this sign-in. Click Sign in with Google again.") from e
+        raise
+    return gmail_service(creds)
 
 
 def find_attachments(payload, exts):
     stack, out = [payload], []
     while stack:
         p = stack.pop()
-        stack += p.get("parts", [])
+        stack += reversed(p.get("parts", []))
         name = p.get("filename")
         if not name or not ext_allowed(name, exts):
             continue
@@ -139,6 +202,11 @@ def find_attachments(payload, exts):
             continue  # signature logos etc.
         out.append((name, p.get("body", {})))
     return out
+
+
+def sender_of(header):
+    name, addr = parseaddr(header)
+    return name or addr, addr.split("@")[-1] or "unknown"
 
 
 def search(service, query, exts, progress):
@@ -154,18 +222,19 @@ def search(service, query, exts, progress):
     for i, mid in enumerate(ids, 1):
         progress(f"Reading email {i} of {len(ids)}…")
         m = service.users().messages().get(userId="me", id=mid, format="full").execute()
-        files = find_attachments(m["payload"], exts)
-        if not files:
+        parts = find_attachments(m["payload"], exts)
+        if not parts:
             continue
         h = {x["name"].lower(): x["value"] for x in m["payload"].get("headers", [])}
-        addr = parseaddr(h.get("from", ""))
+        sender, domain = sender_of(h.get("from", ""))
         mails.append({
             "id": mid,
             "date": dt.datetime.fromtimestamp(int(m["internalDate"]) / 1000).date(),
-            "sender": addr[0] or addr[1],
-            "domain": addr[1].split("@")[-1] or "unknown",
+            "sender": sender,
+            "domain": domain,
             "subject": h.get("subject", "(no subject)"),
-            "files": files,
+            "files": [name for name, _ in parts],
+            "parts": parts,
         })
     return sorted(mails, key=lambda m: m["date"])
 
@@ -178,145 +247,330 @@ def read_index(root):
         return set()
 
 
-def download(service, mail, root):
-    folder = root / mail["date"].strftime("%Y-%m")
-    folder.mkdir(parents=True, exist_ok=True)
-    saved = []
-    for name, body in mail["files"]:
+def upgrade_index(index):
+    """Add the gmail_msgid column to a list written by version 1. Old rows leave it empty."""
+    try:
+        with open(index, encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.reader(f))
+    except FileNotFoundError:
+        return
+    if not rows or "gmail_msgid" in rows[0]:
+        return
+    rows = [rows[0] + ["gmail_msgid"]] + [r + [""] for r in rows[1:]]
+    tmp = index.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
+        csv.writer(f).writerows(rows)
+    os.replace(tmp, index)  # all or nothing, so the list is never left half written
+
+
+def attachment_data(service, mail):
+    """Return [(name, bytes)] for one email, or None if it is gone."""
+    from googleapiclient.errors import HttpError
+    out = []
+    for name, body in mail["parts"]:
         data = body.get("data")
         if not data and body.get("attachmentId"):
-            data = service.users().messages().attachments().get(
-                userId="me", messageId=mail["id"], id=body["attachmentId"]).execute()["data"]
-        if not data:
-            continue
-        path = unique_path(folder / safe_filename(f"{mail['date']}_{mail['domain']}_{name}"))
-        path.write_bytes(base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)))
-        saved.append(path)
+            try:
+                data = service.users().messages().attachments().get(
+                    userId="me", messageId=mail["id"], id=body["attachmentId"]).execute()["data"]
+            except HttpError as e:
+                if e.resp.status == 404:
+                    return None
+                raise
+        if data:
+            out.append((name, base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))))
+    return out
+
+
+def download(service, mail, root):
+    """Save one email's attachments. Return how many, or None if the email is gone."""
+    files = attachment_data(service, mail)
+    if files is None:
+        return None
+    root.mkdir(parents=True, exist_ok=True)
     index = root / INDEX_NAME
+    upgrade_index(index)
+    folder = root / mail["date"].strftime("%Y-%m")
+    folder.mkdir(exist_ok=True)
+    saved = []
+    for name, data in files:
+        path = unique_path(folder / safe_filename(f"{mail['date']}_{mail['domain']}_{name}"))
+        path.write_bytes(data)
+        saved.append(path)
     new = not index.exists()
     with open(index, "a", encoding="utf-8-sig" if new else "utf-8", newline="") as f:
         w = csv.writer(f)
         if new:
-            w.writerow(["date", "sender", "subject", "file", "gmail_id"])
+            w.writerow(INDEX_COLUMNS)
         for p in saved:
-            w.writerow([mail["date"], mail["sender"], mail["subject"], str(p.relative_to(root)), mail["id"]])
+            w.writerow([mail["date"], mail["sender"], mail["subject"], str(p.relative_to(root)),
+                        mail["id"], int(mail["id"], 16)])
     return len(saved)
 
 
 def friendly(e):
-    text = str(e)
+    if isinstance(e, MailError):
+        return str(e)
+    if isinstance(e, OSError) and e.filename:
+        return (f"Windows would not let the app use this file:\n{e.filename}\n\n"
+                f"If {INDEX_NAME} is open in Excel, close it and try again.")
+    if isinstance(e, ssl.SSLCertVerificationError):
+        return ("The secure connection to Google could not be verified.\n"
+                "An antivirus or company proxy may be intercepting it.")
+    text, kind = str(e), type(e).__name__
+    if kind == "WSGITimeoutError":
+        return "The sign-in was not finished in time. Click Sign in with Google to try again."
     if "access_denied" in text:
-        return "Google refused the sign-in.\nIf your app is in Testing mode, add your Gmail as a Test user (see docs/SETUP_GOOGLE.md)."
-    if isinstance(e, OSError) or "Unable to find the server" in text or "timed out" in text:
+        return ("Google refused the sign-in.\nOn the warning page choose Advanced, then continue. "
+                "If your project is in Testing, add your address as a test user.")
+    if "accessNotConfigured" in text or "Gmail API has not been used" in text:
+        return "The Gmail API is turned off in your Google project. See step 2 of the setup guide."
+    if "insufficient" in text.lower() and "403" in text:
+        return "The app was not allowed to read your email. Sign out, sign in again and tick that box."
+    if isinstance(e, OSError) or kind in ("TransportError", "ServerNotFoundError"):
         return "Cannot reach Google. Check your internet connection and try again."
-    if "invalid_client" in text or "client_secret" in text:
-        return "The credentials.json file looks wrong.\nDownload it again (Desktop app type) and choose it under Settings → Change credentials."
     return f"Something went wrong:\n\n{text}"
 
 
 # ---------- UI ----------
 
+def apply_theme(root):
+    """Windows 11 look, sharp on scaled screens. Return a function that scales pixel sizes."""
+    import sv_ttk
+    from tkinter import font, ttk
+    sv_ttk.set_theme("light", root)
+    scale = root.winfo_fpixels("1i") / 96
+    px = lambda n: round(n * scale)
+    # the theme gives its fonts in pixels, which do not grow with the screen's scaling
+    for name in font.names(root):
+        if name.startswith("SunValley"):
+            f = font.nametofont(name, root=root)
+            f.configure(size=px(f.cget("size")))
+    style = ttk.Style(root)
+    row = font.nametofont("SunValleyBodyFont", root=root).metrics("linespace") + px(14)
+    style.configure("Treeview", rowheight=row)
+    style.configure("Strong.TLabel", font="SunValleyBodyStrongFont")
+    return px
+
+
+def app_icon(tk):
+    """A white download arrow on a blue square, so the window does not show Tk's feather."""
+    img = tk.PhotoImage(width=32, height=32)
+    img.put(ACCENT, to=(1, 1, 31, 31))
+    img.put("white", to=(13, 6, 19, 17))
+    for i in range(8):
+        img.put("white", to=(8 + i, 16 + i, 24 - i, 17 + i))
+    img.put("white", to=(8, 25, 24, 28))
+    return img
+
+
 def run_app():
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
+    import keyring
     from tkcalendar import DateEntry
 
     s = load_settings()
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # must come before the window exists
+    except (AttributeError, OSError):
+        pass
     root = tk.Tk()
+    root.withdraw()  # stay hidden until it is built, sized and placed
     root.title("Invoice Downloader")
-    root.geometry("900x560")
-    state = {"mails": {}, "checked": set(), "service": None}
+    px = apply_theme(root)
+    icon = app_icon(tk)
+    root.iconphoto(True, icon)
+    width = min(px(980), root.winfo_screenwidth() - px(40))
+    height = min(px(640), root.winfo_screenheight() - px(90))
+    left = (root.winfo_screenwidth() - width) // 2
+    top_edge = max(0, (root.winfo_screenheight() - height - px(80)) // 2)  # leaves room for the taskbar
+    root.geometry(f"{width}x{height}+{left}+{top_edge}")
+    root.minsize(min(px(920), width), min(px(540), height))
+    state = {"mails": {}, "checked": set(), "found": None, "email": "", "save_root": s["save_root"]}
 
     def ui(fn, *a, **kw):
         root.after(0, lambda: fn(*a, **kw))
 
-    nb = ttk.Notebook(root)
-    nb.pack(fill="both", expand=True, padx=8, pady=8)
-    tab_dl, tab_rules = ttk.Frame(nb, padding=8), ttk.Frame(nb, padding=8)
-    nb.add(tab_dl, text="  Download  ")
-    nb.add(tab_rules, text="  Rules & Settings  ")
+    login_view = ttk.Frame(root)
+    main_view = ttk.Frame(root, padding=(px(20), px(14), px(20), px(12)))
 
-    # --- Rules tab ---
-    def labeled_text(row, label, lines, hint):
-        ttk.Label(tab_rules, text=label, font=("", 10, "bold")).grid(row=row, column=0, sticky="nw", pady=4)
-        t = tk.Text(tab_rules, height=4, width=40, font=("", 10))
-        t.insert("1.0", "\n".join(lines))
-        t.grid(row=row, column=1, sticky="we", pady=4)
-        ttk.Label(tab_rules, text=hint, foreground="gray").grid(row=row, column=2, sticky="nw", padx=8)
-        return t
+    def show_view(view):
+        login_view.pack_forget()
+        main_view.pack_forget()
+        view.pack(fill="both", expand=True)
 
-    kw_box = labeled_text(0, "Subject contains", s["keywords"], "One word or phrase per line.\nExample: invoice")
-    from_box = labeled_text(1, "From these senders", s["senders"],
-                            "One per line. A full address\n(billing@abc.com) or a whole\ncompany (@abc.com).")
-    match = tk.StringVar(value=s["match"])
-    mf = ttk.Frame(tab_rules)
-    ttk.Label(tab_rules, text="Match", font=("", 10, "bold")).grid(row=2, column=0, sticky="w", pady=4)
-    ttk.Radiobutton(mf, text="Any rule (subject OR sender)", variable=match, value="any").pack(side="left")
-    ttk.Radiobutton(mf, text="All rules (subject AND sender)", variable=match, value="all").pack(side="left", padx=12)
-    mf.grid(row=2, column=1, columnspan=2, sticky="w")
+    # ---------- account ----------
 
-    ttk.Label(tab_rules, text="File types", font=("", 10, "bold")).grid(row=3, column=0, sticky="nw", pady=4)
-    gf = ttk.Frame(tab_rules)
-    group_vars = {}
-    for i, g in enumerate(FILE_GROUPS):
-        group_vars[g] = tk.BooleanVar(value=g in s["groups"])
-        ttk.Checkbutton(gf, text=g, variable=group_vars[g]).grid(row=i // 4, column=i % 4, sticky="w", padx=(0, 14))
-    gf.grid(row=3, column=1, columnspan=2, sticky="w")
-    ttk.Label(tab_rules, text="Other file types", font=("", 10, "bold")).grid(row=4, column=0, sticky="w", pady=4)
-    other = tk.StringVar(value=s["other_ext"])
-    ttk.Entry(tab_rules, textvariable=other).grid(row=4, column=1, sticky="we")
-    ttk.Label(tab_rules, text="Example: txt, json", foreground="gray").grid(row=4, column=2, sticky="w", padx=8)
+    def saved_token():
+        return keyring.get_password(KEYRING_SERVICE, TOKEN_ENTRY)
 
-    ttk.Label(tab_rules, text="Save files to", font=("", 10, "bold")).grid(row=5, column=0, sticky="w", pady=4)
-    save_root = tk.StringVar(value=s["save_root"])
-    ttk.Entry(tab_rules, textvariable=save_root).grid(row=5, column=1, sticky="we")
-    ttk.Button(tab_rules, text="Browse…",
-               command=lambda: save_root.set(filedialog.askdirectory(initialdir=save_root.get()) or save_root.get())
-               ).grid(row=5, column=2, sticky="w", padx=8)
-    tab_rules.columnconfigure(1, weight=1)
-
-    def current_settings():
-        lines = lambda t: [x.strip() for x in t.get("1.0", "end").splitlines() if x.strip()]
-        return {"keywords": lines(kw_box), "senders": lines(from_box), "match": match.get(),
-                "groups": [g for g, v in group_vars.items() if v.get()], "other_ext": other.get(),
-                "save_root": save_root.get()}
-
-    def pick_credentials():
-        f = filedialog.askopenfilename(title="Choose your credentials.json",
-                                       filetypes=[("Google credentials", "*.json")])
-        if not f:
-            return False
-        APP_DIR.mkdir(parents=True, exist_ok=True)
-        shutil.copy(f, CRED_FILE)
+    def forget_sign_in():
+        for entry in (TOKEN_ENTRY, ADDRESS_ENTRY):
+            if keyring.get_password(KEYRING_SERVICE, entry):
+                keyring.delete_password(KEYRING_SERVICE, entry)
         TOKEN_FILE.unlink(missing_ok=True)
-        state["service"] = None
-        messagebox.showinfo("Invoice Downloader", "Credentials saved. Click Search to sign in.")
+        state["email"] = ""
+
+    def choose_credentials():
+        """Ask for credentials.json and keep a copy. Returns True if a good file was chosen."""
+        chosen = filedialog.askopenfilename(title="Choose your credentials.json",
+                                            filetypes=[("Google credentials", "*.json")])
+        if not chosen:
+            return False
+        try:
+            client_config(chosen)
+            APP_DIR.mkdir(parents=True, exist_ok=True)
+            if Path(chosen).resolve() != CRED_FILE.resolve():
+                shutil.copy(chosen, CRED_FILE)
+        except Exception as e:
+            messagebox.showerror("Invoice Downloader", friendly(e))
+            return False
         return True
 
-    def sign_out():
+    # ---------- sign-in screen ----------
+
+    welcome = ttk.Frame(login_view)
+    welcome.place(relx=0.5, rely=0.5, anchor="center")
+    logo = icon.zoom(max(1, round(px(48) / 32)))
+    brand = ttk.Frame(welcome)
+    brand.grid(row=0, column=0, columnspan=2, pady=(0, px(16)))
+    ttk.Label(brand, image=logo).pack(side="left", padx=(0, px(12)))
+    titles = ttk.Frame(brand)
+    titles.pack(side="left")
+    ttk.Label(titles, text="Invoice Downloader", font="SunValleySubtitleFont").pack(anchor="w")
+    ttk.Label(titles, text="Save invoice attachments from your Gmail", foreground=MUTED).pack(anchor="w")
+
+    sign_in_card = ttk.Frame(welcome, style="Card.TFrame", padding=px(22))
+    sign_in_card.grid(row=1, column=0, sticky="nsew", padx=(0, px(8)))
+    ttk.Label(sign_in_card, text="Sign in", font="SunValleyBodyLargeFont").pack(anchor="w", pady=(0, px(12)))
+    ttk.Label(sign_in_card, text="Google sign-in file", style="Strong.TLabel").pack(anchor="w")
+    file_state = ttk.Label(sign_in_card, foreground=MUTED, width=40)
+    file_state.pack(anchor="w")
+    file_btn = ttk.Button(sign_in_card)
+    file_btn.pack(anchor="w", pady=(px(6), px(16)))
+    google_btn = ttk.Button(sign_in_card, style="Accent.TButton")
+    google_btn.pack(fill="x")
+    note = ttk.Label(sign_in_card, wraplength=px(320), foreground=DANGER)
+    note.pack(anchor="w", pady=(px(8), 0))
+    attempt = [0]  # only the latest browser attempt may report a failure
+
+    def refresh_login():
+        ready = CRED_FILE.exists()
+        file_state.config(text="credentials.json is ready" if ready else "Choose your credentials.json first")
+        file_btn.config(text="Change file…" if ready else "Choose credentials.json…")
+        google_btn.config(text="Sign in with Google")
+        google_btn.state(["!disabled"] if ready else ["disabled"])
+
+    def pick_for_login():
+        if choose_credentials():
+            attempt[0] += 1
+            note.config(text="")
+            refresh_login()
+
+    def signed_in(creds, address):
+        try:
+            keyring.set_password(KEYRING_SERVICE, TOKEN_ENTRY, creds.refresh_token)
+            keyring.set_password(KEYRING_SERVICE, ADDRESS_ENTRY, address)
+        except Exception as e:
+            return note.config(text=f"Could not save the sign-in in Windows Credential Manager: {e}",
+                               foreground=DANGER)
         TOKEN_FILE.unlink(missing_ok=True)
-        state["service"] = None
-        messagebox.showinfo("Invoice Downloader", "Signed out. You will sign in again on the next search.")
+        attempt[0] += 1
+        state["email"] = address
+        show_main()
+        root.lift()
+        root.focus_force()
 
-    af = ttk.Frame(tab_rules)
-    ttk.Button(af, text="Save rules", command=lambda: (save_settings(current_settings()),
-                                                       messagebox.showinfo("Invoice Downloader", "Rules saved."))
-               ).pack(side="left")
-    ttk.Button(af, text="Change credentials.json…", command=pick_credentials).pack(side="left", padx=8)
-    ttk.Button(af, text="Sign out of Google", command=sign_out).pack(side="left")
-    af.grid(row=6, column=0, columnspan=3, sticky="w", pady=16)
+    def sign_in_failed(number, text):
+        if number == attempt[0] and login_view.winfo_manager():  # still true when minimised
+            note.config(text=text, foreground=DANGER)
+            refresh_login()
 
-    # --- Download tab ---
-    top = ttk.Frame(tab_dl)
-    top.pack(fill="x")
+    def accept(creds, address):
+        if login_view.winfo_manager():  # the window may be minimised while the browser is in front
+            signed_in(creds, address)
+
+    def start_sign_in():
+        attempt[0] += 1
+        number = attempt[0]
+        note.config(text="Finish signing in on the page that opened in your browser.", foreground=MUTED)
+        google_btn.config(text="Open the sign-in page again")
+
+        def run():
+            try:
+                creds = google_sign_in()
+                address = gmail_service(creds).users().getProfile(userId="me").execute()["emailAddress"]
+            except Exception as e:
+                ui(sign_in_failed, number, friendly(e))
+            else:
+                ui(accept, creds, address)
+        threading.Thread(target=run, daemon=True).start()
+
+    file_btn.config(command=pick_for_login)
+    google_btn.config(command=start_sign_in)
+
+    help_card = ttk.Frame(welcome, style="Card.TFrame", padding=px(22))
+    help_card.grid(row=1, column=1, sticky="nsew", padx=(px(8), 0))
+    ttk.Label(help_card, text="First time?", font="SunValleyBodyLargeFont").pack(anchor="w", pady=(0, px(4)))
+
+    def step(title, text, link=None, url=None):
+        ttk.Label(help_card, text=title, style="Strong.TLabel").pack(anchor="w", pady=(px(8), 0))
+        ttk.Label(help_card, text=text, wraplength=px(320)).pack(anchor="w")
+        if link:
+            ttk.Button(help_card, text=link, command=lambda: webbrowser.open(url)).pack(anchor="w", pady=(px(4), 0))
+
+    step("1. Get credentials.json", "Use the file you were sent, or make your own once.",
+         "Open the setup guide", GUIDE_URL)
+    step("2. Sign in with Google", "Choose the account that receives your invoices.")
+    step("3. Pass the warning", "On \"Google hasn't verified this app\", choose Advanced, then continue "
+                               "to the app. Tick the box to let it read your email.")
+    ttk.Label(welcome, text=PRIVACY_NOTE, wraplength=px(700), justify="center",
+              foreground=MUTED).grid(row=2, column=0, columnspan=2, pady=(px(14), 0))
+
+    def show_login(message="", color=DANGER):
+        clear_results()
+        attempt[0] += 1
+        note.config(text=message, foreground=color)
+        refresh_login()
+        show_view(login_view)
+
+    # ---------- main screen ----------
+
+    header = ttk.Frame(main_view)
+    header.pack(fill="x", pady=(0, px(10)))
+    ttk.Label(header, text="Invoice Downloader", font="SunValleySubtitleFont").pack(side="left")
+    settings_btn = ttk.Menubutton(header, text="Settings  ")
+    settings_btn.pack(side="right")
+    account = ttk.Label(header, foreground=MUTED)
+    account.pack(side="right", padx=px(12))
+
+    filters = ttk.Frame(main_view, style="Card.TFrame", padding=px(14))
+    filters.pack(fill="x")
+    filters.columnconfigure(1, weight=1)
+
+    def filter_row(row, label):
+        ttk.Label(filters, text=label, style="Strong.TLabel").grid(row=row, column=0, sticky="w", padx=(0, px(14)))
+        f = ttk.Frame(filters)
+        f.grid(row=row, column=1, sticky="ew", pady=px(3))
+        return f
+
+    # dates
+    dates = filter_row(0, "Dates")
     today = dt.date.today()
-    ttk.Label(top, text="From").pack(side="left")
-    d_from = DateEntry(top, date_pattern="yyyy-mm-dd", width=12)
-    d_from.set_date(today.replace(day=1))
-    d_from.pack(side="left", padx=4)
-    ttk.Label(top, text="To").pack(side="left", padx=(8, 0))
-    d_to = DateEntry(top, date_pattern="yyyy-mm-dd", width=12)
-    d_to.pack(side="left", padx=4)
+
+    def date_field(label, value, gap):
+        ttk.Label(dates, text=label, foreground=MUTED).pack(side="left", padx=(gap, px(6)))
+        d = DateEntry(dates, date_pattern="yyyy-mm-dd", width=11, font="SunValleyBodyFont",
+                      background=ACCENT, foreground="white", selectbackground=ACCENT,
+                      headersbackground="#f3f3f3", weekendbackground="white")
+        d.set_date(value)
+        d.pack(side="left")
+        return d
+
+    d_from = date_field("From", today.replace(day=1), 0)
+    d_to = date_field("To", today, px(10))
 
     def set_range(first, last):
         d_from.set_date(first)
@@ -326,24 +580,80 @@ def run_app():
         end = today.replace(day=1) - dt.timedelta(days=1)
         set_range(end.replace(day=1), end)
 
-    ttk.Button(top, text="This month", command=lambda: set_range(today.replace(day=1), today)).pack(side="left", padx=4)
-    ttk.Button(top, text="Last month", command=last_month).pack(side="left")
-    search_btn = ttk.Button(top, text="🔍 Search")
-    search_btn.pack(side="left", padx=12)
+    ttk.Button(dates, text="This month",
+               command=lambda: set_range(today.replace(day=1), today)).pack(side="left", padx=(px(12), px(6)))
+    ttk.Button(dates, text="Last month", command=last_month).pack(side="left")
+    search_btn = ttk.Button(dates, text="Search", style="Accent.TButton", width=10)
+    search_btn.pack(side="right")
 
+    # which emails
+    words = filter_row(1, "Subject")
+    words.columnconfigure((0, 3), weight=1, uniform="words")
+    subject = tk.StringVar(value=", ".join(s["keywords"]))
+    ttk.Entry(words, textvariable=subject, font="SunValleyBodyFont", width=10).grid(row=0, column=0, sticky="ew")
+    match = ttk.Combobox(words, values=list(MATCH_CHOICES), state="readonly", width=4, font="SunValleyBodyFont")
+    match.set(next(k for k, v in MATCH_CHOICES.items() if v == s["match"]) if s["match"] in MATCH_CHOICES.values()
+              else "or")
+    match.bind("<<ComboboxSelected>>", lambda _e: match.selection_clear())
+    match.grid(row=0, column=1, padx=px(8))
+    ttk.Label(words, text="Sender", style="Strong.TLabel").grid(row=0, column=2, padx=(0, px(8)))
+    senders = tk.StringVar(value=", ".join(s["senders"]))
+    ttk.Entry(words, textvariable=senders, font="SunValleyBodyFont", width=10).grid(row=0, column=3, sticky="ew")
+    ttk.Label(filters, foreground=MUTED,
+              text="Separate with commas, for example: invoice, hóa đơn  or  @abc.com. An empty box is ignored."
+              ).grid(row=2, column=1, sticky="w")
+
+    # which files
+    types = filter_row(3, "Files")
+    group_vars = {}
+    for g in FILE_GROUPS:
+        group_vars[g] = tk.BooleanVar(value=g in s["groups"])
+        ttk.Checkbutton(types, text=SHORT_NAMES.get(g, g), variable=group_vars[g]).pack(side="left", padx=(0, px(6)))
+    other = tk.StringVar(value=s["other_ext"])
+    ttk.Label(types, text="Other", foreground=MUTED).pack(side="left", padx=(px(6), px(6)))
+    ttk.Entry(types, textvariable=other, font="SunValleyBodyFont", width=8).pack(side="left", fill="x", expand=True)
+
+    def current_settings():
+        return {"keywords": split_list(subject.get()), "senders": split_list(senders.get()),
+                "match": MATCH_CHOICES[match.get()], "groups": [g for g, v in group_vars.items() if v.get()],
+                "other_ext": other.get(), "save_root": state["save_root"]}
+
+    # packed from the bottom up, so a small window shrinks the table and never hides the buttons
+    footer = ttk.Frame(main_view)
+    footer.pack(side="bottom", fill="x", pady=(px(8), 0))
+    bottom = ttk.Frame(main_view)
+    bottom.pack(side="bottom", fill="x", pady=(px(10), 0))
+
+    table = ttk.Frame(main_view)
+    table.pack(side="top", fill="both", expand=True, pady=(px(10), 0))
     cols = ("pick", "date", "from", "subject", "files")
-    tree = ttk.Treeview(tab_dl, columns=cols, show="headings", selectmode="none")
-    for c, title, w in zip(cols, ("✔", "Date", "From", "Subject", "Files"), (40, 90, 180, 330, 220)):
-        tree.heading(c, text=title)
-        tree.column(c, width=w, stretch=c in ("subject", "files"), anchor="center" if c == "pick" else "w")
-    tree.tag_configure("done", foreground="gray")
-    sb = ttk.Scrollbar(tab_dl, orient="vertical", command=tree.yview)
+    tree = ttk.Treeview(table, columns=cols, show="headings", selectmode="none", height=3)
+    for c, title, w in zip(cols, ("✔", "Date", "From", "Subject", "Files"), (44, 100, 180, 300, 220)):
+        anchor = "center" if c == "pick" else "w"
+        tree.heading(c, text=title, anchor=anchor)
+        tree.column(c, width=px(w), minwidth=px(40), stretch=c in ("subject", "files"), anchor=anchor)
+    tree.tag_configure("done", foreground="#8a8a8a")
+    sb = ttk.Scrollbar(table, orient="vertical", command=tree.yview)
     tree.configure(yscrollcommand=sb.set)
-    tree.pack(side="top", fill="both", expand=True, pady=8)
+    sb.pack(side="right", fill="y")
+    tree.pack(side="left", fill="both", expand=True)
+    placeholder = ttk.Label(table, foreground=MUTED, justify="center")
+
+    def show_placeholder(text="Pick a date range, then click Search."):
+        if tree.get_children():
+            placeholder.place_forget()
+        else:
+            placeholder.config(text=text)
+            placeholder.place(relx=0.5, rely=0.5, anchor="center")
+
+    def clear_results():
+        tree.delete(*tree.get_children())
+        state["mails"], state["checked"], state["found"] = {}, set(), None
+        show_placeholder()
 
     def set_checked(iid, on):
         (state["checked"].add if on else state["checked"].discard)(iid)
-        tree.set(iid, "pick", "☑" if on else "☐")
+        tree.set(iid, "pick", "✔" if on else "☐")
 
     def toggle(e):
         iid = tree.identify_row(e.y)
@@ -352,37 +662,54 @@ def run_app():
 
     tree.bind("<Button-1>", toggle)
 
-    bottom = ttk.Frame(tab_dl)
-    bottom.pack(fill="x")
     ttk.Button(bottom, text="Select all", command=lambda: [set_checked(i, True) for i in tree.get_children()]
                ).pack(side="left")
     ttk.Button(bottom, text="Select none", command=lambda: [set_checked(i, False) for i in tree.get_children()]
-               ).pack(side="left", padx=4)
-    dl_btn = ttk.Button(bottom, text="⬇ Download selected")
-    dl_btn.pack(side="left", padx=12)
+               ).pack(side="left", padx=px(8))
 
     def open_folder():
-        p = Path(save_root.get())
+        p = Path(state["save_root"])
         p.mkdir(parents=True, exist_ok=True)
         os.startfile(p)
 
-    ttk.Button(bottom, text="📂 Open folder", command=open_folder).pack(side="left")
-    bar = ttk.Progressbar(bottom, length=160)
-    bar.pack(side="right")
-    status = ttk.Label(tab_dl, text="Pick dates and click Search.")
-    status.pack(fill="x", pady=(6, 0))
+    dl_btn = ttk.Button(bottom, text="Download selected", style="Accent.TButton")
+    dl_btn.pack(side="right")
+    ttk.Button(bottom, text="Open folder", command=open_folder).pack(side="right", padx=px(8))
+    folder_label = ttk.Label(bottom, foreground=MUTED)
+    folder_label.pack(side="right", padx=px(4))
+    bar = ttk.Progressbar(footer, length=px(180))  # shown only while working
+    status = ttk.Label(footer, text="Ready.", foreground=MUTED)
+    status.pack(side="left", fill="x", expand=True)
+
+    def show_folder():
+        path = state["save_root"]
+        folder_label.config(text="Saves to " + (path if len(path) <= 40 else "…" + path[-39:]))
+
+    def show_main():
+        account.config(text=state["email"])
+        clear_results()
+        show_folder()
+        status.config(text="Ready.")
+        show_view(main_view)
 
     def busy(on):
-        for b in (search_btn, dl_btn):
+        for b in (search_btn, dl_btn, settings_btn):
             b.state(["disabled"] if on else ["!disabled"])
+        if on:
+            bar.config(mode="indeterminate")
+            bar.pack(side="right", before=status)
+            bar.start(12)
+        else:
+            bar.stop()
+            bar.pack_forget()
 
     def worker(job):
         def run():
             try:
-                if state["service"] is None:
-                    ui(status.config, text="Waiting for Google sign-in in your browser…")
-                    state["service"] = gmail_service()
-                job(state["service"])
+                ui(status.config, text="Connecting to Gmail…")
+                job(refreshed_service(saved_token()))  # a new connection each time: it is not thread-safe
+            except LoginError as e:  # e.g. access was removed in the Google Account
+                ui(show_login, friendly(e))
             except Exception as e:
                 ui(messagebox.showerror, "Invoice Downloader", friendly(e))
                 ui(status.config, text="Stopped.")
@@ -392,35 +719,32 @@ def run_app():
         threading.Thread(target=run, daemon=True).start()
 
     def show_results(mails, done_ids):
-        tree.delete(*tree.get_children())
-        state["mails"], state["checked"] = {}, set()
+        clear_results()
+        state["found"] = mails
         for m in mails:
             done = m["id"] in done_ids
             tree.insert("", "end", iid=m["id"], tags=("done",) if done else (),
                         values=("☐", m["date"], m["sender"], m["subject"] + ("  (already downloaded)" if done else ""),
-                                ", ".join(n for n, _ in m["files"])))
+                                ", ".join(m["files"])))
             state["mails"][m["id"]] = m
             set_checked(m["id"], not done)
+        show_placeholder("No emails with matching files. Try a wider date range or fewer filters.")
         new = len(mails) - sum(m["id"] in done_ids for m in mails)
         status.config(text=f"Found {len(mails)} emails ({new} new). Tick the ones you want and click Download.")
 
     def on_search():
-        if not CRED_FILE.exists():
-            messagebox.showinfo("Invoice Downloader",
-                                "First time? Choose the credentials.json file you made with the setup guide "
-                                "(docs/SETUP_GOOGLE.md).")
-            if not pick_credentials():
-                return
         cur = current_settings()
         if not extensions(cur):
-            return messagebox.showwarning("Invoice Downloader", "Tick at least one file type under Rules & Settings.")
+            return messagebox.showwarning("Invoice Downloader", "Tick at least one file type.")
         if d_from.get_date() > d_to.get_date():
             return messagebox.showwarning("Invoice Downloader", "The From date is after the To date.")
         save_settings(cur)
+        if not saved_token():
+            return show_login("Sign in again to continue.")
         query, exts, root_dir = build_query(cur, d_from.get_date(), d_to.get_date()), extensions(cur), Path(cur["save_root"])
 
-        def job(svc):
-            mails = search(svc, query, exts, lambda t: ui(status.config, text=t))
+        def job(service):
+            mails = search(service, query, exts, lambda t: ui(status.config, text=t))
             ui(show_results, mails, read_index(root_dir))
         status.config(text="Searching…")
         worker(job)
@@ -429,28 +753,85 @@ def run_app():
         picked = [state["mails"][i] for i in tree.get_children() if i in state["checked"]]
         if not picked:
             return messagebox.showinfo("Invoice Downloader", "Nothing ticked. Click a row to tick it.")
-        root_dir = Path(save_root.get())
+        if not saved_token():
+            return show_login("Sign in again to continue.")
+        root_dir = Path(state["save_root"])
 
-        def job(svc):
-            total = 0
-            ui(bar.config, maximum=len(picked), value=0)
+        def job(service):
+            total, saved = 0, []
+            ui(bar.stop)
+            ui(bar.config, mode="determinate", maximum=len(picked), value=0)
             for i, m in enumerate(picked, 1):
-                total += download(svc, m, root_dir)
-                ui(bar.config, value=i)
                 ui(status.config, text=f"Downloading {i} of {len(picked)} emails…")
-            ui(status.config, text=f"Done. Saved {total} files to {root_dir}")
-            ui(lambda: [tree.item(m["id"], tags=("done",)) or set_checked(m["id"], False) for m in picked])
+                count = download(service, m, root_dir)
+                if count is not None:
+                    total += count
+                    saved.append(m)
+                ui(bar.config, value=i)
+            gone = len(picked) - len(saved)
+            note = f" {gone} emails are no longer there; click Search again." if gone else ""
+            ui(status.config, text=f"Done. Saved {total} files to {root_dir}.{note}")
+            ui(lambda: [tree.item(m["id"], tags=("done",)) or set_checked(m["id"], False) for m in saved])
         worker(job)
 
     search_btn.config(command=on_search)
     dl_btn.config(command=on_download)
+
+    # ---------- Settings menu ----------
+
+    def change_folder():
+        chosen = filedialog.askdirectory(title="Save files to", initialdir=state["save_root"])
+        if not chosen:
+            return
+        state["save_root"] = str(Path(chosen))
+        save_settings(current_settings())
+        show_folder()
+        if state["found"] is not None:  # "already downloaded" depends on the folder's list
+            show_results(state["found"], read_index(Path(state["save_root"])))
+        else:
+            status.config(text=f"Files will be saved to {state['save_root']}")
+
+    def change_credentials():
+        if choose_credentials():
+            forget_sign_in()  # the old sign-in belongs to the old file
+            show_login("Sign in again with the new file.", MUTED)
+
+    def sign_out():
+        if not messagebox.askyesno("Sign out", f"Sign out of {state['email']}?\n\n"
+                                               "The saved sign-in is deleted from this computer."):
+            return
+        forget_sign_in()
+        show_login("Signed out. To remove the app's access completely, visit myaccount.google.com/permissions.",
+                   MUTED)
+
+    menu = tk.Menu(settings_btn, tearoff=False)
+    menu.add_command(label="Save folder…", command=change_folder)
+    menu.add_command(label="Change credentials file…", command=change_credentials)
+    menu.add_separator()
+    menu.add_command(label="Sign out", command=sign_out)
+    settings_btn["menu"] = menu
+
     root.protocol("WM_DELETE_WINDOW", lambda: (save_settings(current_settings()), root.destroy()))
+    # a saved sign-in goes straight to the main screen
+    try:
+        signed_in_before = bool(saved_token()) and CRED_FILE.exists()
+        state["email"] = keyring.get_password(KEYRING_SERVICE, ADDRESS_ENTRY) or ""
+    except Exception as e:
+        signed_in_before = False
+        root.after(0, show_login, f"Could not read Windows Credential Manager: {e}")
+    if signed_in_before:
+        show_main()
+    else:
+        show_login()
+    root.deiconify()
     root.mainloop()
 
 
 def selftest():
+    import tempfile
     s = {**DEFAULTS, "keywords": ["invoice", 'hóa "đơn'], "senders": ["@abc.com", "x@y.com"],
          "groups": ["PDF", "Word"], "other_ext": ".TXT, json"}
+    assert split_list(" invoice, hóa đơn;receipt\n,") == ["invoice", "hóa đơn", "receipt"]
     d = dt.date(2026, 10, 1)
     q = build_query(s, d, d)
     start = int(dt.datetime(2026, 10, 1).timestamp())
@@ -468,12 +849,29 @@ def selftest():
     long_name = safe_filename("x" * 300 + ".xlsx")
     assert long_name.endswith(".xlsx") and len(long_name) == 155, long_name
     payload = {"parts": [
-        {"filename": "INV-1.pdf", "body": {"attachmentId": "A"}, "headers": []},
+        {"filename": "hóa đơn 1.pdf", "body": {"attachmentId": "A"}, "headers": []},
         {"filename": "logo.png", "body": {"data": "x"},
          "headers": [{"name": "Content-Disposition", "value": "inline"}]},
         {"parts": [{"filename": "list.docx", "body": {"data": "eA"}, "headers": []}]},
     ]}
-    assert sorted(n for n, _ in find_attachments(payload, exts | {"png"})) == ["INV-1.pdf", "list.docx"]
+    assert [n for n, _ in find_attachments(payload, exts | {"png"})] == ["hóa đơn 1.pdf", "list.docx"]
+    assert sender_of('"Công ty ABC, JSC" <billing@abc.com>') == ("Công ty ABC, JSC", "abc.com")
+    with tempfile.TemporaryDirectory() as tmp:
+        index = Path(tmp) / INDEX_NAME
+        index.write_text("date,sender,subject,file,gmail_id\n2026-10-05,A,B,c.pdf,18c2f\n", encoding="utf-8-sig")
+        upgrade_index(index)
+        upgrade_index(index)  # a second run changes nothing
+        assert index.read_text(encoding="utf-8-sig").splitlines() == [
+            ",".join(INDEX_COLUMNS), "2026-10-05,A,B,c.pdf,18c2f,"]
+        assert read_index(Path(tmp)) == {"18c2f"}
+        bad = Path(tmp) / "web.json"
+        bad.write_text('{"web": {}}', encoding="utf-8")
+        try:
+            client_config(bad)
+        except MailError:
+            pass
+        else:
+            raise AssertionError("a web client file must be refused")
     print("selftest ok")
 
 
