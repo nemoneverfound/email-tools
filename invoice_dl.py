@@ -227,8 +227,8 @@ def run_app():
     root.geometry("900x560")
     state = {"mails": {}, "checked": set(), "service": None}
 
-    def ui(fn, *a):
-        root.after(0, lambda: fn(*a))
+    def ui(fn, *a, **kw):
+        root.after(0, lambda: fn(*a, **kw))
 
     nb = ttk.Notebook(root)
     nb.pack(fill="both", expand=True, padx=8, pady=8)
