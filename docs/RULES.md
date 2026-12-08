@@ -67,4 +67,4 @@ Logos embedded in email signatures are skipped automatically, even when Images i
 3. Check the sender spelling. Copy it straight from the email.
 4. Make sure the right **file types** are ticked.
 5. Try with Subject and Senders empty to see *all* attachments, then narrow it down.
-6. Check you signed in with the right Google account (**Sign out of Google** to switch).
+6. Check you are connected to the right Gmail account (shown under **Rules & Settings**).

@@ -18,7 +18,7 @@ jobs:
           python-version: "3.12"
       - run: pip install -r requirements.txt pyinstaller
       - run: python invoice_dl.py --selftest
-      - run: python -c "import tkinter, tkcalendar, googleapiclient.discovery, google_auth_oauthlib.flow"
+      - run: python -c "import tkinter, tkcalendar, keyring.backends.Windows"
       # babel.numbers is loaded dynamically by tkcalendar, PyInstaller misses it without the hint
       - run: pyinstaller --onefile --windowed --name InvoiceDownloader --hidden-import babel.numbers invoice_dl.py
       - uses: actions/upload-artifact@v4

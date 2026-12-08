@@ -9,10 +9,10 @@ No coding or installation needed: it's a single `.exe` file.
 ## Quick start
 
 1. **Download** `InvoiceDownloader.exe` from the [Releases page](https://github.com/dungnd19/email-tools/releases/latest).
-2. **Connect Google (one time, about 10 minutes)**: follow [docs/SETUP_GOOGLE.md](docs/SETUP_GOOGLE.md). You end up with a file called `credentials.json`.
+2. **Create an App Password (one time, a few minutes)**: follow [docs/SETUP_APP_PASSWORD.md](docs/SETUP_APP_PASSWORD.md). You end up with 16 letters from Google.
 3. **Use it**: double-click `InvoiceDownloader.exe` → pick **From** and **To** dates → **Search** → **Download selected** → **Open folder**.
 
-The first time you click Search, the app asks for your `credentials.json` and opens your browser so you can sign in to Google. After that it remembers you.
+The first time you click Search, the app asks for your Gmail address and the App Password. After that it remembers you.
 
 ## Where are my files?
 
@@ -43,9 +43,10 @@ See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 
 ## Privacy
 
-- The app only asks Google for **read-only** access. It cannot send, delete or change emails.
-- Everything stays on your computer. Your sign-in is saved in `%APPDATA%\InvoiceDownloader\`, and **Sign out of Google** in the app deletes it.
-- It talks only to Google, using your own Google Cloud project.
+- The app only reads your email. The App Password, however, gives **full access** to your Gmail account.
+- The password is stored in Windows Credential Manager. **Sign out** in the app deletes it, and you can revoke it at any time in your [Google Account](https://myaccount.google.com/apppasswords).
+- Everything stays on your computer. The app talks only to `imap.gmail.com`.
+- Google [does not recommend App Passwords](https://support.google.com/accounts/answer/185833) where "Sign in with Google" is available. If you want that instead (read-only access, more setup), use the [`oauth` branch](../../tree/oauth).
 
 ## For developers
 

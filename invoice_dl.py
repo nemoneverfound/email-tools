@@ -1,22 +1,29 @@
 """Invoice Downloader: pick dates, find invoice emails in Gmail, save their attachments."""
-import base64
 import csv
 import datetime as dt
+import email
+import imaplib
 import json
 import os
 import re
-import shutil
+import ssl
 import sys
 import threading
+import webbrowser
+from email import policy
 from email.utils import parseaddr
 from pathlib import Path
 
 APP_DIR = Path(os.environ.get("APPDATA", Path.home())) / "InvoiceDownloader"
-CRED_FILE = APP_DIR / "credentials.json"
-TOKEN_FILE = APP_DIR / "token.json"
 SETTINGS_FILE = APP_DIR / "settings.json"
-SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
+IMAP_HOST = "imap.gmail.com"
+KEYRING_SERVICE = "InvoiceDownloader"  # entry name in Windows Credential Manager
+APP_PASSWORD_URL = "https://myaccount.google.com/apppasswords"
+PRIVACY_NOTE = ("The app only reads your email. The App Password, however, gives full access to your Gmail "
+                "account. It is stored in Windows Credential Manager, and you can revoke it at any time in "
+                "your Google Account.")
 INDEX_NAME = "downloaded.csv"
+INDEX_COLUMNS = ["date", "sender", "subject", "file", "gmail_id", "gmail_msgid"]
 
 FILE_GROUPS = {
     "PDF": ["pdf"],
@@ -41,6 +48,7 @@ def documents_dir():
 
 
 DEFAULTS = {
+    "email": "",
     "keywords": ["invoice", "hóa đơn", "receipt"],
     "senders": [],
     "match": "any",
@@ -106,68 +114,131 @@ def unique_path(p):
     return out
 
 
-# ---------- Gmail ----------
+# ---------- Gmail over IMAP ----------
 
-def gmail_service():
-    from google.auth.transport.requests import Request
-    from google.oauth2.credentials import Credentials
-    from google_auth_oauthlib.flow import InstalledAppFlow
-    from googleapiclient.discovery import build
-
-    creds = Credentials.from_authorized_user_file(str(TOKEN_FILE), SCOPES) if TOKEN_FILE.exists() else None
-    if creds and creds.expired and creds.refresh_token:
-        try:
-            creds.refresh(Request())
-        except Exception:  # e.g. invalid_grant after 7 days in Google "Testing" mode
-            creds = None
-    if not creds or not creds.valid:
-        creds = InstalledAppFlow.from_client_secrets_file(str(CRED_FILE), SCOPES).run_local_server(port=0)
-    TOKEN_FILE.write_text(creds.to_json(), encoding="utf-8")
-    return build("gmail", "v1", credentials=creds, cache_discovery=False)
+class MailError(Exception):
+    """An error whose text is already written for the user."""
 
 
-def find_attachments(payload, exts):
-    stack, out = [payload], []
-    while stack:
-        p = stack.pop()
-        stack += p.get("parts", [])
-        name = p.get("filename")
+def connect(address, password):
+    # Pass a context: without one, imaplib does not verify the server's certificate.
+    imap = imaplib.IMAP4_SSL(IMAP_HOST, ssl_context=ssl.create_default_context(), timeout=60)
+    try:
+        imap.login(address, password)
+    except imaplib.IMAP4.abort:
+        raise
+    except imaplib.IMAP4.error as e:
+        if "not enabled for IMAP" in str(e) or "IMAP access is disabled" in str(e):
+            raise MailError("IMAP is turned off for this Google account.\nIf it is a work or school account, "
+                            "ask your admin.") from e
+        raise MailError("Gmail did not accept this address and App Password.\n\n"
+                        "Use the 16-letter App Password, not your normal Gmail password. App Passwords need "
+                        "2-Step Verification, and changing your Google password cancels them.") from e
+    return imap
+
+
+def disconnect(imap):
+    try:
+        imap.logout()
+    except Exception:
+        pass  # the work is done; a failed goodbye does not matter
+
+
+def open_all_mail(imap):
+    # Gmail translates folder names, so find All Mail by its \All flag rather than by name.
+    name = '"[Gmail]/All Mail"'
+    for line in imap.list()[1]:
+        m = re.match(rb'\(([^)]*)\) "[^"]*" (.+)$', line) if isinstance(line, bytes) else None
+        if m and rb"\All" in m[1].split():
+            name = m[2].decode("ascii")
+            break
+    # readonly: the server refuses any change to the mailbox on this connection
+    if imap.select(name, readonly=True)[0] != "OK":
+        raise MailError('Cannot open "All Mail".\nIn Gmail, go to Settings > Labels and tick "Show in IMAP" '
+                        'for All Mail.')
+
+
+def search_uids(imap, query):
+    # X-GM-RAW takes Gmail search syntax. Send it as a literal so "hóa đơn" and quotes survive.
+    imap.literal = query.encode("utf-8")
+    typ, data = imap.uid("SEARCH", "CHARSET", "UTF-8", "X-GM-RAW")
+    if typ != "OK":
+        raise MailError("Gmail rejected the search. Shorten the subject or sender list, then try again.")
+    return data[0].split() if data and data[0] else []
+
+
+def fetch(imap, uid):
+    """Return (message id, date, parsed message), or None if the email is gone."""
+    # BODY.PEEK leaves unread emails unread.
+    typ, data = imap.uid("FETCH", uid, "(X-GM-MSGID INTERNALDATE BODY.PEEK[])")
+    raw = next((d[1] for d in data if isinstance(d, tuple)), None)
+    if typ != "OK" or raw is None:
+        return None
+    # The server may list the attributes before or after the message itself.
+    meta = b" ".join(d[0] if isinstance(d, tuple) else d for d in data if d)
+    msgid = int(re.search(rb"X-GM-MSGID (\d+)", meta)[1])
+    date = dt.date(*imaplib.Internaldate2tuple(meta)[:3])  # local date
+    return msgid, date, email.message_from_bytes(raw, policy=policy.default)
+
+
+def find_attachments(msg, exts):
+    out = []
+    for part in msg.walk():
+        name = part.get_filename()
         if not name or not ext_allowed(name, exts):
             continue
-        disp = next((h["value"] for h in p.get("headers", []) if h["name"].lower() == "content-disposition"), "")
-        if disp.lower().startswith("inline") and ext_allowed(name, FILE_GROUPS["Images"]):
+        if part.get_content_disposition() == "inline" and ext_allowed(name, FILE_GROUPS["Images"]):
             continue  # signature logos etc.
-        out.append((name, p.get("body", {})))
+        if part.get_content_type() == "message/rfc822":
+            data = part.get_payload(0).as_bytes()
+        else:
+            data = part.get_payload(decode=True)
+        if data:
+            out.append((name, data))
     return out
 
 
-def search(service, query, exts, progress):
-    ids, token = [], None
-    while True:
-        r = service.users().messages().list(userId="me", q=query, pageToken=token, maxResults=500).execute()
-        ids += [m["id"] for m in r.get("messages", [])]
-        token = r.get("nextPageToken")
-        if not token:
-            break
-    mails = []
-    # ponytail: one request per email, fine for hundreds; switch to batch requests if people search thousands.
-    for i, mid in enumerate(ids, 1):
-        progress(f"Reading email {i} of {len(ids)}…")
-        m = service.users().messages().get(userId="me", id=mid, format="full").execute()
-        files = find_attachments(m["payload"], exts)
-        if not files:
+def sender_of(msg):
+    try:
+        a = next(a for a in msg["from"].addresses if a.domain)  # skips junk from an unquoted comma
+        name, addr = a.display_name, a.addr_spec
+    except Exception:  # missing or malformed From header
+        name, addr = parseaddr(str(msg.get("from", "")))
+    return name or addr, addr.split("@")[-1] or "unknown"
+
+
+def search(imap, query, exts, progress):
+    """Return (emails with matching attachments, number of emails that could not be read)."""
+    uids = search_uids(imap, query)
+    mails, unreadable = [], 0
+    # ponytail: fetches each matching email in full, and again on Download; read BODYSTRUCTURE if searches get slow.
+    for i, uid in enumerate(uids, 1):
+        progress(f"Reading email {i} of {len(uids)}…")
+        got = fetch(imap, uid)
+        if not got:
             continue
-        h = {x["name"].lower(): x["value"] for x in m["payload"].get("headers", [])}
-        addr = parseaddr(h.get("from", ""))
+        msgid, date, msg = got
+        try:
+            files = [name for name, _ in find_attachments(msg, exts)]
+            if not files:
+                continue
+            sender, domain = sender_of(msg)
+            subject = str(msg.get("subject", "(no subject)"))
+        except Exception:  # one badly formed email must not stop the search
+            unreadable += 1
+            continue
         mails.append({
-            "id": mid,
-            "date": dt.datetime.fromtimestamp(int(m["internalDate"]) / 1000).date(),
-            "sender": addr[0] or addr[1],
-            "domain": addr[1].split("@")[-1] or "unknown",
-            "subject": h.get("subject", "(no subject)"),
+            "id": format(msgid, "x"),  # hex, the same ID the Gmail API version stored
+            "msgid": msgid,
+            "uid": uid,
+            "date": date,
+            "sender": sender,
+            "domain": domain,
+            "subject": subject,
             "files": files,
+            "exts": exts,
         })
-    return sorted(mails, key=lambda m: m["date"])
+    return sorted(mails, key=lambda m: m["date"]), unreadable
 
 
 def read_index(root):
@@ -178,40 +249,60 @@ def read_index(root):
         return set()
 
 
-def download(service, mail, root):
-    folder = root / mail["date"].strftime("%Y-%m")
-    folder.mkdir(parents=True, exist_ok=True)
-    saved = []
-    for name, body in mail["files"]:
-        data = body.get("data")
-        if not data and body.get("attachmentId"):
-            data = service.users().messages().attachments().get(
-                userId="me", messageId=mail["id"], id=body["attachmentId"]).execute()["data"]
-        if not data:
-            continue
-        path = unique_path(folder / safe_filename(f"{mail['date']}_{mail['domain']}_{name}"))
-        path.write_bytes(base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)))
-        saved.append(path)
+def upgrade_index(index):
+    """Add the gmail_msgid column to a list written by version 1. Old rows leave it empty."""
+    try:
+        with open(index, encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.reader(f))
+    except FileNotFoundError:
+        return
+    if not rows or "gmail_msgid" in rows[0]:
+        return
+    rows = [rows[0] + ["gmail_msgid"]] + [r + [""] for r in rows[1:]]
+    tmp = index.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
+        csv.writer(f).writerows(rows)
+    os.replace(tmp, index)  # all or nothing, so the list is never left half written
+
+
+def download(imap, mail, root):
+    """Save one email's attachments. Return how many, or None if the email is gone."""
+    got = fetch(imap, mail["uid"])
+    if not got or got[0] != mail["msgid"]:
+        return None
+    root.mkdir(parents=True, exist_ok=True)
     index = root / INDEX_NAME
+    upgrade_index(index)
+    folder = root / mail["date"].strftime("%Y-%m")
+    folder.mkdir(exist_ok=True)
+    saved = []
+    for name, data in find_attachments(got[2], mail["exts"]):
+        path = unique_path(folder / safe_filename(f"{mail['date']}_{mail['domain']}_{name}"))
+        path.write_bytes(data)
+        saved.append(path)
     new = not index.exists()
     with open(index, "a", encoding="utf-8-sig" if new else "utf-8", newline="") as f:
         w = csv.writer(f)
         if new:
-            w.writerow(["date", "sender", "subject", "file", "gmail_id"])
+            w.writerow(INDEX_COLUMNS)
         for p in saved:
-            w.writerow([mail["date"], mail["sender"], mail["subject"], str(p.relative_to(root)), mail["id"]])
+            w.writerow([mail["date"], mail["sender"], mail["subject"], str(p.relative_to(root)),
+                        mail["id"], mail["msgid"]])
     return len(saved)
 
 
 def friendly(e):
-    text = str(e)
-    if "access_denied" in text:
-        return "Google refused the sign-in.\nIf your app is in Testing mode, add your Gmail as a Test user (see docs/SETUP_GOOGLE.md)."
-    if isinstance(e, OSError) or "Unable to find the server" in text or "timed out" in text:
-        return "Cannot reach Google. Check your internet connection and try again."
-    if "invalid_client" in text or "client_secret" in text:
-        return "The credentials.json file looks wrong.\nDownload it again (Desktop app type) and choose it under Settings → Change credentials."
-    return f"Something went wrong:\n\n{text}"
+    if isinstance(e, MailError):
+        return str(e)
+    if isinstance(e, OSError) and e.filename:
+        return (f"Windows would not let the app use this file:\n{e.filename}\n\n"
+                f"If {INDEX_NAME} is open in Excel, close it and try again.")
+    if isinstance(e, ssl.SSLCertVerificationError):
+        return ("The secure connection to Gmail could not be verified.\n"
+                "An antivirus or company proxy may be intercepting it.")
+    if isinstance(e, (OSError, imaplib.IMAP4.abort)):
+        return "Cannot reach Gmail. Check your internet connection and try again."
+    return f"Something went wrong:\n\n{e}"
 
 
 # ---------- UI ----------
@@ -219,16 +310,17 @@ def friendly(e):
 def run_app():
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
+    import keyring
     from tkcalendar import DateEntry
 
     s = load_settings()
     root = tk.Tk()
     root.title("Invoice Downloader")
     root.geometry("900x560")
-    state = {"mails": {}, "checked": set(), "service": None}
+    state = {"mails": {}, "checked": set(), "email": s["email"]}
 
-    def ui(fn, *a):
-        root.after(0, lambda: fn(*a))
+    def ui(fn, *a, **kw):
+        root.after(0, lambda: fn(*a, **kw))
 
     nb = ttk.Notebook(root)
     nb.pack(fill="both", expand=True, padx=8, pady=8)
@@ -277,34 +369,121 @@ def run_app():
 
     def current_settings():
         lines = lambda t: [x.strip() for x in t.get("1.0", "end").splitlines() if x.strip()]
-        return {"keywords": lines(kw_box), "senders": lines(from_box), "match": match.get(),
+        return {"email": state["email"], "keywords": lines(kw_box), "senders": lines(from_box), "match": match.get(),
                 "groups": [g for g, v in group_vars.items() if v.get()], "other_ext": other.get(),
                 "save_root": save_root.get()}
 
-    def pick_credentials():
-        f = filedialog.askopenfilename(title="Choose your credentials.json",
-                                       filetypes=[("Google credentials", "*.json")])
-        if not f:
-            return False
-        APP_DIR.mkdir(parents=True, exist_ok=True)
-        shutil.copy(f, CRED_FILE)
-        TOKEN_FILE.unlink(missing_ok=True)
-        state["service"] = None
-        messagebox.showinfo("Invoice Downloader", "Credentials saved. Click Search to sign in.")
-        return True
+    def saved_password():
+        return keyring.get_password(KEYRING_SERVICE, state["email"]) if state["email"] else None
+
+    def forget_password():
+        if saved_password():
+            keyring.delete_password(KEYRING_SERVICE, state["email"])
+
+    def account_text():
+        return f"Connected as {state['email']}" if state["email"] else "Not connected to Gmail."
+
+    def account_changed():
+        # results belong to the previous account
+        tree.delete(*tree.get_children())
+        state["mails"], state["checked"] = {}, set()
+        account.config(text=account_text())
+        save_settings(current_settings())
+
+    def connect_dialog(then=None):
+        win = tk.Toplevel(root)
+        win.title("Connect to Gmail")
+        win.transient(root)
+        win.resizable(False, False)
+        f = ttk.Frame(win, padding=16)
+        f.pack(fill="both", expand=True)
+        address, password = tk.StringVar(value=state["email"]), tk.StringVar()
+        ttk.Label(f, text="Gmail address", font=("", 10, "bold")).pack(anchor="w")
+        first = ttk.Entry(f, textvariable=address, width=48)
+        first.pack(fill="x", pady=(2, 10))
+        ttk.Label(f, text="App Password", font=("", 10, "bold")).pack(anchor="w")
+        ttk.Entry(f, textvariable=password, show="•").pack(fill="x", pady=2)
+        ttk.Label(f, text="16 letters from Google. Not your normal Gmail password.",
+                  foreground="gray").pack(anchor="w")
+        ttk.Label(f, text=PRIVACY_NOTE, wraplength=360).pack(anchor="w", pady=10)
+        note = ttk.Label(f, wraplength=360, foreground="#b00020")
+        note.pack(anchor="w")
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=(8, 0))
+
+        def failed(text):
+            if win.winfo_exists():
+                note.config(text=text)
+                ok.state(["!disabled"])
+
+        def done(addr, pw):
+            if not win.winfo_exists():  # cancelled while connecting
+                return
+            try:
+                keyring.set_password(KEYRING_SERVICE, addr, pw)
+                if addr != state["email"]:
+                    forget_password()  # the previous account's
+            except Exception as e:
+                return failed(f"Could not save the password in Windows Credential Manager: {e}")
+            state["email"] = addr
+            account_changed()
+            win.destroy()
+            status.config(text=account_text())
+            if then:
+                then()
+
+        def submit(_event=None):
+            addr, pw = address.get().strip(), "".join(password.get().split())  # Google shows it with spaces
+            if "@" not in addr or " " in addr or not pw or not (addr + pw).isascii():
+                return note.config(text="Enter your Gmail address and the App Password.")
+            if ok.instate(["disabled"]):
+                return
+            ok.state(["disabled"])
+            note.config(text="Connecting to Gmail…")
+
+            def run():
+                try:
+                    imap = connect(addr, pw)
+                    try:
+                        open_all_mail(imap)
+                    finally:
+                        disconnect(imap)
+                except Exception as e:
+                    ui(failed, friendly(e))
+                else:
+                    ui(done, addr, pw)
+            threading.Thread(target=run, daemon=True).start()
+
+        ok = ttk.Button(row, text="Connect", command=submit)
+        ok.pack(side="left")
+        ttk.Button(row, text="Create an App Password…",
+                   command=lambda: webbrowser.open(APP_PASSWORD_URL)).pack(side="left", padx=8)
+        ttk.Button(row, text="Cancel", command=win.destroy).pack(side="right")
+        win.bind("<Return>", submit)
+        win.bind("<Escape>", lambda _e: win.destroy())
+        first.focus_set()
+        win.grab_set()
 
     def sign_out():
-        TOKEN_FILE.unlink(missing_ok=True)
-        state["service"] = None
-        messagebox.showinfo("Invoice Downloader", "Signed out. You will sign in again on the next search.")
+        forget_password()
+        state["email"] = ""
+        account_changed()
+        status.config(text=account_text())
+        messagebox.showinfo("Invoice Downloader",
+                            "Signed out. The saved App Password is deleted from this computer.\n"
+                            "To cancel it completely, remove it in your Google Account.")
 
     af = ttk.Frame(tab_rules)
     ttk.Button(af, text="Save rules", command=lambda: (save_settings(current_settings()),
                                                        messagebox.showinfo("Invoice Downloader", "Rules saved."))
                ).pack(side="left")
-    ttk.Button(af, text="Change credentials.json…", command=pick_credentials).pack(side="left", padx=8)
-    ttk.Button(af, text="Sign out of Google", command=sign_out).pack(side="left")
-    af.grid(row=6, column=0, columnspan=3, sticky="w", pady=16)
+    password_btn = ttk.Button(af, text="Change App Password…", command=connect_dialog)
+    password_btn.pack(side="left", padx=8)
+    signout_btn = ttk.Button(af, text="Sign out", command=sign_out)
+    signout_btn.pack(side="left")
+    af.grid(row=6, column=0, columnspan=3, sticky="w", pady=(16, 4))
+    account = ttk.Label(tab_rules, text=account_text(), foreground="gray")
+    account.grid(row=7, column=0, columnspan=3, sticky="w")
 
     # --- Download tab ---
     top = ttk.Frame(tab_dl)
@@ -373,55 +552,57 @@ def run_app():
     status.pack(fill="x", pady=(6, 0))
 
     def busy(on):
-        for b in (search_btn, dl_btn):
+        for b in (search_btn, dl_btn, password_btn, signout_btn):
             b.state(["disabled"] if on else ["!disabled"])
 
     def worker(job):
+        address = state["email"]
+
         def run():
+            imap = None
             try:
-                if state["service"] is None:
-                    ui(status.config, text="Waiting for Google sign-in in your browser…")
-                    state["service"] = gmail_service()
-                job(state["service"])
+                ui(status.config, text="Connecting to Gmail…")
+                imap = connect(address, keyring.get_password(KEYRING_SERVICE, address))
+                open_all_mail(imap)
+                job(imap)
             except Exception as e:
                 ui(messagebox.showerror, "Invoice Downloader", friendly(e))
                 ui(status.config, text="Stopped.")
             finally:
+                if imap:
+                    disconnect(imap)
                 ui(busy, False)
         busy(True)
         threading.Thread(target=run, daemon=True).start()
 
-    def show_results(mails, done_ids):
+    def show_results(mails, unreadable, done_ids):
         tree.delete(*tree.get_children())
         state["mails"], state["checked"] = {}, set()
         for m in mails:
             done = m["id"] in done_ids
             tree.insert("", "end", iid=m["id"], tags=("done",) if done else (),
                         values=("☐", m["date"], m["sender"], m["subject"] + ("  (already downloaded)" if done else ""),
-                                ", ".join(n for n, _ in m["files"])))
+                                ", ".join(m["files"])))
             state["mails"][m["id"]] = m
             set_checked(m["id"], not done)
         new = len(mails) - sum(m["id"] in done_ids for m in mails)
-        status.config(text=f"Found {len(mails)} emails ({new} new). Tick the ones you want and click Download.")
+        skipped = f" {unreadable} emails could not be read." if unreadable else ""
+        status.config(text=f"Found {len(mails)} emails ({new} new).{skipped} Tick the ones you want and click Download.")
 
     def on_search():
-        if not CRED_FILE.exists():
-            messagebox.showinfo("Invoice Downloader",
-                                "First time? Choose the credentials.json file you made with the setup guide "
-                                "(docs/SETUP_GOOGLE.md).")
-            if not pick_credentials():
-                return
         cur = current_settings()
         if not extensions(cur):
             return messagebox.showwarning("Invoice Downloader", "Tick at least one file type under Rules & Settings.")
         if d_from.get_date() > d_to.get_date():
             return messagebox.showwarning("Invoice Downloader", "The From date is after the To date.")
         save_settings(cur)
+        if not saved_password():
+            return connect_dialog(then=on_search)
         query, exts, root_dir = build_query(cur, d_from.get_date(), d_to.get_date()), extensions(cur), Path(cur["save_root"])
 
-        def job(svc):
-            mails = search(svc, query, exts, lambda t: ui(status.config, text=t))
-            ui(show_results, mails, read_index(root_dir))
+        def job(imap):
+            mails, unreadable = search(imap, query, exts, lambda t: ui(status.config, text=t))
+            ui(show_results, mails, unreadable, read_index(root_dir))
         status.config(text="Searching…")
         worker(job)
 
@@ -429,17 +610,24 @@ def run_app():
         picked = [state["mails"][i] for i in tree.get_children() if i in state["checked"]]
         if not picked:
             return messagebox.showinfo("Invoice Downloader", "Nothing ticked. Click a row to tick it.")
+        if not saved_password():
+            return connect_dialog(then=on_download)
         root_dir = Path(save_root.get())
 
-        def job(svc):
-            total = 0
+        def job(imap):
+            total, saved = 0, []
             ui(bar.config, maximum=len(picked), value=0)
             for i, m in enumerate(picked, 1):
-                total += download(svc, m, root_dir)
-                ui(bar.config, value=i)
                 ui(status.config, text=f"Downloading {i} of {len(picked)} emails…")
-            ui(status.config, text=f"Done. Saved {total} files to {root_dir}")
-            ui(lambda: [tree.item(m["id"], tags=("done",)) or set_checked(m["id"], False) for m in picked])
+                count = download(imap, m, root_dir)
+                if count is not None:
+                    total += count
+                    saved.append(m)
+                ui(bar.config, value=i)
+            gone = len(picked) - len(saved)
+            note = f" {gone} emails are no longer there; click Search again." if gone else ""
+            ui(status.config, text=f"Done. Saved {total} files to {root_dir}.{note}")
+            ui(lambda: [tree.item(m["id"], tags=("done",)) or set_checked(m["id"], False) for m in saved])
         worker(job)
 
     search_btn.config(command=on_search)
@@ -449,6 +637,7 @@ def run_app():
 
 
 def selftest():
+    import tempfile
     s = {**DEFAULTS, "keywords": ["invoice", 'hóa "đơn'], "senders": ["@abc.com", "x@y.com"],
          "groups": ["PDF", "Word"], "other_ext": ".TXT, json"}
     d = dt.date(2026, 10, 1)
@@ -467,13 +656,24 @@ def selftest():
     assert safe_filename(" .. ") == "file"
     long_name = safe_filename("x" * 300 + ".xlsx")
     assert long_name.endswith(".xlsx") and len(long_name) == 155, long_name
-    payload = {"parts": [
-        {"filename": "INV-1.pdf", "body": {"attachmentId": "A"}, "headers": []},
-        {"filename": "logo.png", "body": {"data": "x"},
-         "headers": [{"name": "Content-Disposition", "value": "inline"}]},
-        {"parts": [{"filename": "list.docx", "body": {"data": "eA"}, "headers": []}]},
-    ]}
-    assert sorted(n for n, _ in find_attachments(payload, exts | {"png"})) == ["INV-1.pdf", "list.docx"]
+    from email.message import EmailMessage
+    msg = EmailMessage()
+    msg["From"] = '"Công ty ABC, JSC" <billing@abc.com>'
+    msg.set_content("hi")
+    msg.add_attachment(b"pdf", maintype="application", subtype="pdf", filename="hóa đơn 1.pdf")
+    msg.add_attachment(b"logo", maintype="image", subtype="png", filename="logo.png", disposition="inline")
+    msg.add_attachment(b"docx", maintype="application", subtype="octet-stream", filename="list.docx")
+    parsed = email.message_from_bytes(msg.as_bytes(), policy=policy.default)
+    assert find_attachments(parsed, exts | {"png"}) == [("hóa đơn 1.pdf", b"pdf"), ("list.docx", b"docx")]
+    assert sender_of(parsed) == ("Công ty ABC, JSC", "abc.com"), sender_of(parsed)
+    with tempfile.TemporaryDirectory() as tmp:
+        index = Path(tmp) / INDEX_NAME
+        index.write_text("date,sender,subject,file,gmail_id\n2026-10-05,A,B,c.pdf,18c2f\n", encoding="utf-8-sig")
+        upgrade_index(index)
+        upgrade_index(index)  # a second run changes nothing
+        assert index.read_text(encoding="utf-8-sig").splitlines() == [
+            ",".join(INDEX_COLUMNS), "2026-10-05,A,B,c.pdf,18c2f,"]
+        assert read_index(Path(tmp)) == {"18c2f"}
     print("selftest ok")
 
 
