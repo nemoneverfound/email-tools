@@ -8,7 +8,7 @@ No coding or installation needed: it's a single `.exe` file.
 
 ## Quick start
 
-1. **Download** `InvoiceDownloader.exe` from the [Releases page](https://github.com/dungnd19/email-tools/releases/latest).
+1. **Download** `InvoiceDownloader.exe` from the [Releases page](https://github.com/nemoneverfound/email-tools/releases/latest).
 2. **Create an App Password (one time, a few minutes)**: follow [docs/SETUP_APP_PASSWORD.md](docs/SETUP_APP_PASSWORD.md). You end up with 16 letters from Google.
 3. **Use it**: double-click `InvoiceDownloader.exe` → **Sign in** → pick **From** and **To** dates → **Search** → **Download selected** → **Open folder**.
 

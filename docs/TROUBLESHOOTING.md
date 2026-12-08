@@ -4,7 +4,7 @@
 The app isn't signed with a paid certificate, so Windows warns about it. Click **More info** → **Run anyway**.
 
 ### My antivirus deleted or blocked the app
-Some antivirus programs distrust apps packed with PyInstaller. Add an exception for `InvoiceDownloader.exe`, or download it again from the official [Releases page](https://github.com/dungnd19/email-tools/releases).
+Some antivirus programs distrust apps packed with PyInstaller. Add an exception for `InvoiceDownloader.exe`, or download it again from the official [Releases page](https://github.com/nemoneverfound/email-tools/releases).
 
 ### "Gmail did not accept this address and App Password"
 - Use the 16-letter App Password, not your normal Gmail password.
