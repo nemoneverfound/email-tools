@@ -9,7 +9,7 @@ Some antivirus programs distrust apps packed with PyInstaller. Add an exception 
 ### "Gmail did not accept this address and App Password"
 - Use the 16-letter App Password, not your normal Gmail password.
 - Check the address is the account that created the App Password.
-- If it worked before: changing your Google password cancels App Passwords. [Create a new one](SETUP_APP_PASSWORD.md#step-2-create-the-app-password), then **Rules & Settings → Change App Password…**
+- If it worked before: changing your Google password cancels App Passwords. [Create a new one](SETUP_APP_PASSWORD.md#step-2-create-the-app-password), then enter it on the sign-in screen or under **Settings → Change App Password…**
 
 ### I can't find "App passwords" in my Google Account
 It needs 2-Step Verification. Google also hides it for work or school accounts, accounts with Advanced Protection, and accounts whose 2-Step Verification uses only security keys. For those, try the [`oauth` branch](../../../tree/oauth).
@@ -33,12 +33,12 @@ An antivirus "mail shield" or a company proxy is intercepting the connection. Tu
 See ["Found nothing?" in RULES.md](RULES.md#found-nothing).
 
 ### An email shows up but a file isn't saved
-That file type isn't ticked under **Rules & Settings → File types**. Tick it, or add it to **Other file types**.
+That file type isn't ticked in the **Files** row. Tick it, or type it in the **Other** box.
 
 ### I want to download something again
 Rows already downloaded are grey and unticked. Click a row to tick it again. The new copy is saved with `_2` at the end of its name.
 
 ### Start completely fresh
-Click **Sign out** in the app, close it, then delete the folder `%APPDATA%\InvoiceDownloader` (paste that into the File Explorer address bar). Your downloaded files are not affected.
+Choose **Settings → Sign out** in the app, close it, then delete the folder `%APPDATA%\InvoiceDownloader` (paste that into the File Explorer address bar). Your downloaded files are not affected.
 
 If you used version 1, that folder also holds your old `token.json` and `credentials.json`. This version does not use them.

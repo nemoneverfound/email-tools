@@ -19,9 +19,11 @@ SETTINGS_FILE = APP_DIR / "settings.json"
 IMAP_HOST = "imap.gmail.com"
 KEYRING_SERVICE = "InvoiceDownloader"  # entry name in Windows Credential Manager
 APP_PASSWORD_URL = "https://myaccount.google.com/apppasswords"
+TWO_STEP_URL = "https://myaccount.google.com/signinoptions/two-step-verification"
 PRIVACY_NOTE = ("The app only reads your email. The App Password, however, gives full access to your Gmail "
                 "account. It is stored in Windows Credential Manager, and you can revoke it at any time in "
                 "your Google Account.")
+ACCENT, MUTED, BORDER, DANGER = "#005fb8", "#6b6b6b", "#d6d6d6", "#c42b1c"
 INDEX_NAME = "downloaded.csv"
 INDEX_COLUMNS = ["date", "sender", "subject", "file", "gmail_id", "gmail_msgid"]
 
@@ -34,6 +36,9 @@ FILE_GROUPS = {
     "Archives (zip, rar)": ["zip", "rar", "7z"],
     "Images": ["jpg", "jpeg", "png", "heic", "tif", "tiff"],
 }
+
+MATCH_CHOICES = {"or": "any", "and": "all"}  # what the screen shows -> what settings.json stores
+SHORT_NAMES = {"E-invoice XML": "XML", "Archives (zip, rar)": "ZIP/RAR"}
 
 
 def documents_dir():
@@ -78,6 +83,10 @@ def extensions(s):
     return exts
 
 
+def split_list(text):
+    return [x.strip() for x in re.split(r"[,;\n]+", text) if x.strip()]
+
+
 def ext_allowed(name, exts):
     return Path(name).suffix.lower().lstrip(".") in exts
 
@@ -120,6 +129,10 @@ class MailError(Exception):
     """An error whose text is already written for the user."""
 
 
+class LoginError(MailError):
+    """Gmail refused the sign-in."""
+
+
 def connect(address, password):
     # Pass a context: without one, imaplib does not verify the server's certificate.
     imap = imaplib.IMAP4_SSL(IMAP_HOST, ssl_context=ssl.create_default_context(), timeout=60)
@@ -129,9 +142,9 @@ def connect(address, password):
         raise
     except imaplib.IMAP4.error as e:
         if "not enabled for IMAP" in str(e) or "IMAP access is disabled" in str(e):
-            raise MailError("IMAP is turned off for this Google account.\nIf it is a work or school account, "
+            raise LoginError("IMAP is turned off for this Google account.\nIf it is a work or school account, "
                             "ask your admin.") from e
-        raise MailError("Gmail did not accept this address and App Password.\n\n"
+        raise LoginError("Gmail did not accept this address and App Password.\n\n"
                         "Use the 16-letter App Password, not your normal Gmail password. App Passwords need "
                         "2-Step Verification, and changing your Google password cancels them.") from e
     return imap
@@ -307,6 +320,36 @@ def friendly(e):
 
 # ---------- UI ----------
 
+def apply_theme(root):
+    """Windows 11 look, sharp on scaled screens. Return a function that scales pixel sizes."""
+    import sv_ttk
+    from tkinter import font, ttk
+    sv_ttk.set_theme("light", root)
+    scale = root.winfo_fpixels("1i") / 96
+    px = lambda n: round(n * scale)
+    # the theme gives its fonts in pixels, which do not grow with the screen's scaling
+    for name in font.names(root):
+        if name.startswith("SunValley"):
+            f = font.nametofont(name, root=root)
+            f.configure(size=px(f.cget("size")))
+    style = ttk.Style(root)
+    row = font.nametofont("SunValleyBodyFont", root=root).metrics("linespace") + px(14)
+    style.configure("Treeview", rowheight=row)
+    style.configure("Strong.TLabel", font="SunValleyBodyStrongFont")
+    return px
+
+
+def app_icon(tk):
+    """A white download arrow on a blue square, so the window does not show Tk's feather."""
+    img = tk.PhotoImage(width=32, height=32)
+    img.put(ACCENT, to=(1, 1, 31, 31))
+    img.put("white", to=(13, 6, 19, 17))
+    for i in range(8):
+        img.put("white", to=(8 + i, 16 + i, 24 - i, 17 + i))
+    img.put("white", to=(8, 25, 24, 28))
+    return img
+
+
 def run_app():
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
@@ -314,132 +357,101 @@ def run_app():
     from tkcalendar import DateEntry
 
     s = load_settings()
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # must come before the window exists
+    except (AttributeError, OSError):
+        pass
     root = tk.Tk()
+    root.withdraw()  # stay hidden until it is built, sized and placed
     root.title("Invoice Downloader")
-    root.geometry("900x560")
-    state = {"mails": {}, "checked": set(), "email": s["email"]}
+    px = apply_theme(root)
+    icon = app_icon(tk)
+    root.iconphoto(True, icon)
+    width = min(px(980), root.winfo_screenwidth() - px(40))
+    height = min(px(640), root.winfo_screenheight() - px(90))
+    left = (root.winfo_screenwidth() - width) // 2
+    top_edge = max(0, (root.winfo_screenheight() - height - px(80)) // 2)  # leaves room for the taskbar
+    root.geometry(f"{width}x{height}+{left}+{top_edge}")
+    root.minsize(min(px(920), width), min(px(540), height))
+    state = {"mails": {}, "checked": set(), "found": None, "email": s["email"], "save_root": s["save_root"]}
 
     def ui(fn, *a, **kw):
         root.after(0, lambda: fn(*a, **kw))
 
-    nb = ttk.Notebook(root)
-    nb.pack(fill="both", expand=True, padx=8, pady=8)
-    tab_dl, tab_rules = ttk.Frame(nb, padding=8), ttk.Frame(nb, padding=8)
-    nb.add(tab_dl, text="  Download  ")
-    nb.add(tab_rules, text="  Rules & Settings  ")
+    login_view = ttk.Frame(root)
+    main_view = ttk.Frame(root, padding=(px(20), px(14), px(20), px(12)))
 
-    # --- Rules tab ---
-    def labeled_text(row, label, lines, hint):
-        ttk.Label(tab_rules, text=label, font=("", 10, "bold")).grid(row=row, column=0, sticky="nw", pady=4)
-        t = tk.Text(tab_rules, height=4, width=40, font=("", 10))
-        t.insert("1.0", "\n".join(lines))
-        t.grid(row=row, column=1, sticky="we", pady=4)
-        ttk.Label(tab_rules, text=hint, foreground="gray").grid(row=row, column=2, sticky="nw", padx=8)
-        return t
+    def show_view(view):
+        login_view.pack_forget()
+        main_view.pack_forget()
+        view.pack(fill="both", expand=True)
 
-    kw_box = labeled_text(0, "Subject contains", s["keywords"], "One word or phrase per line.\nExample: invoice")
-    from_box = labeled_text(1, "From these senders", s["senders"],
-                            "One per line. A full address\n(billing@abc.com) or a whole\ncompany (@abc.com).")
-    match = tk.StringVar(value=s["match"])
-    mf = ttk.Frame(tab_rules)
-    ttk.Label(tab_rules, text="Match", font=("", 10, "bold")).grid(row=2, column=0, sticky="w", pady=4)
-    ttk.Radiobutton(mf, text="Any rule (subject OR sender)", variable=match, value="any").pack(side="left")
-    ttk.Radiobutton(mf, text="All rules (subject AND sender)", variable=match, value="all").pack(side="left", padx=12)
-    mf.grid(row=2, column=1, columnspan=2, sticky="w")
-
-    ttk.Label(tab_rules, text="File types", font=("", 10, "bold")).grid(row=3, column=0, sticky="nw", pady=4)
-    gf = ttk.Frame(tab_rules)
-    group_vars = {}
-    for i, g in enumerate(FILE_GROUPS):
-        group_vars[g] = tk.BooleanVar(value=g in s["groups"])
-        ttk.Checkbutton(gf, text=g, variable=group_vars[g]).grid(row=i // 4, column=i % 4, sticky="w", padx=(0, 14))
-    gf.grid(row=3, column=1, columnspan=2, sticky="w")
-    ttk.Label(tab_rules, text="Other file types", font=("", 10, "bold")).grid(row=4, column=0, sticky="w", pady=4)
-    other = tk.StringVar(value=s["other_ext"])
-    ttk.Entry(tab_rules, textvariable=other).grid(row=4, column=1, sticky="we")
-    ttk.Label(tab_rules, text="Example: txt, json", foreground="gray").grid(row=4, column=2, sticky="w", padx=8)
-
-    ttk.Label(tab_rules, text="Save files to", font=("", 10, "bold")).grid(row=5, column=0, sticky="w", pady=4)
-    save_root = tk.StringVar(value=s["save_root"])
-    ttk.Entry(tab_rules, textvariable=save_root).grid(row=5, column=1, sticky="we")
-    ttk.Button(tab_rules, text="Browse…",
-               command=lambda: save_root.set(filedialog.askdirectory(initialdir=save_root.get()) or save_root.get())
-               ).grid(row=5, column=2, sticky="w", padx=8)
-    tab_rules.columnconfigure(1, weight=1)
-
-    def current_settings():
-        lines = lambda t: [x.strip() for x in t.get("1.0", "end").splitlines() if x.strip()]
-        return {"email": state["email"], "keywords": lines(kw_box), "senders": lines(from_box), "match": match.get(),
-                "groups": [g for g, v in group_vars.items() if v.get()], "other_ext": other.get(),
-                "save_root": save_root.get()}
+    # ---------- account ----------
 
     def saved_password():
         return keyring.get_password(KEYRING_SERVICE, state["email"]) if state["email"] else None
 
-    def forget_password():
-        if saved_password():
-            keyring.delete_password(KEYRING_SERVICE, state["email"])
+    def forget_password(address):
+        if address and keyring.get_password(KEYRING_SERVICE, address):
+            keyring.delete_password(KEYRING_SERVICE, address)
 
-    def account_text():
-        return f"Connected as {state['email']}" if state["email"] else "Not connected to Gmail."
+    def credential_form(parent, button_text, connected):
+        """Address and App Password fields. Calls connected() once Gmail accepts them and they are saved.
 
-    def account_changed():
-        # results belong to the previous account
-        tree.delete(*tree.get_children())
-        state["mails"], state["checked"] = {}, set()
-        account.config(text=account_text())
-        save_settings(current_settings())
+        Returns the form and a reset(message, color) function.
+        """
+        form = ttk.Frame(parent)
+        address, password, reveal = tk.StringVar(), tk.StringVar(), tk.BooleanVar()
+        ttk.Label(form, text="Gmail address", style="Strong.TLabel").pack(anchor="w")
+        first = ttk.Entry(form, textvariable=address, width=34, font="SunValleyBodyFont")
+        first.pack(fill="x", pady=(px(4), px(12)))
+        ttk.Label(form, text="App Password", style="Strong.TLabel").pack(anchor="w")
+        secret = ttk.Entry(form, textvariable=password, show="•", font="SunValleyBodyFont")
+        secret.pack(fill="x", pady=(px(4), px(2)))
+        ttk.Checkbutton(form, text="Show password", variable=reveal,
+                        command=lambda: secret.config(show="" if reveal.get() else "•")).pack(anchor="w")
+        ok = ttk.Button(form, text=button_text, style="Accent.TButton")
+        ok.pack(fill="x", pady=(px(10), 0))
+        note = ttk.Label(form, wraplength=px(320), foreground=DANGER)
+        note.pack(anchor="w", pady=(px(8), 0))
 
-    def connect_dialog(then=None):
-        win = tk.Toplevel(root)
-        win.title("Connect to Gmail")
-        win.transient(root)
-        win.resizable(False, False)
-        f = ttk.Frame(win, padding=16)
-        f.pack(fill="both", expand=True)
-        address, password = tk.StringVar(value=state["email"]), tk.StringVar()
-        ttk.Label(f, text="Gmail address", font=("", 10, "bold")).pack(anchor="w")
-        first = ttk.Entry(f, textvariable=address, width=48)
-        first.pack(fill="x", pady=(2, 10))
-        ttk.Label(f, text="App Password", font=("", 10, "bold")).pack(anchor="w")
-        ttk.Entry(f, textvariable=password, show="•").pack(fill="x", pady=2)
-        ttk.Label(f, text="16 letters from Google. Not your normal Gmail password.",
-                  foreground="gray").pack(anchor="w")
-        ttk.Label(f, text=PRIVACY_NOTE, wraplength=360).pack(anchor="w", pady=10)
-        note = ttk.Label(f, wraplength=360, foreground="#b00020")
-        note.pack(anchor="w")
-        row = ttk.Frame(f)
-        row.pack(fill="x", pady=(8, 0))
+        def reset(message="", color=DANGER):
+            address.set(state["email"])
+            password.set("")
+            reveal.set(False)
+            secret.config(show="•")
+            note.config(text=message, foreground=color)
+            ok.state(["!disabled"])
+            (secret if state["email"] else first).focus_set()
 
         def failed(text):
-            if win.winfo_exists():
-                note.config(text=text)
+            if form.winfo_exists():
+                note.config(text=text, foreground=DANGER)
                 ok.state(["!disabled"])
 
         def done(addr, pw):
-            if not win.winfo_exists():  # cancelled while connecting
+            if not form.winfo_exists():  # the popup was closed while connecting
                 return
+            previous = state["email"]
             try:
                 keyring.set_password(KEYRING_SERVICE, addr, pw)
-                if addr != state["email"]:
-                    forget_password()  # the previous account's
+                if previous != addr:
+                    forget_password(previous)
             except Exception as e:
                 return failed(f"Could not save the password in Windows Credential Manager: {e}")
             state["email"] = addr
-            account_changed()
-            win.destroy()
-            status.config(text=account_text())
-            if then:
-                then()
+            reset()
+            connected()
 
         def submit(_event=None):
             addr, pw = address.get().strip(), "".join(password.get().split())  # Google shows it with spaces
-            if "@" not in addr or " " in addr or not pw or not (addr + pw).isascii():
-                return note.config(text="Enter your Gmail address and the App Password.")
             if ok.instate(["disabled"]):
                 return
+            if "@" not in addr or " " in addr or not pw or not (addr + pw).isascii():
+                return note.config(text="Enter your Gmail address and the App Password.", foreground=DANGER)
             ok.state(["disabled"])
-            note.config(text="Connecting to Gmail…")
+            note.config(text="Connecting to Gmail…", foreground=MUTED)
 
             def run():
                 try:
@@ -454,48 +466,98 @@ def run_app():
                     ui(done, addr, pw)
             threading.Thread(target=run, daemon=True).start()
 
-        ok = ttk.Button(row, text="Connect", command=submit)
-        ok.pack(side="left")
-        ttk.Button(row, text="Create an App Password…",
-                   command=lambda: webbrowser.open(APP_PASSWORD_URL)).pack(side="left", padx=8)
-        ttk.Button(row, text="Cancel", command=win.destroy).pack(side="right")
-        win.bind("<Return>", submit)
-        win.bind("<Escape>", lambda _e: win.destroy())
-        first.focus_set()
-        win.grab_set()
+        ok.config(command=submit)
+        for entry in (first, secret):
+            entry.bind("<Return>", submit)
+        return form, reset
 
-    def sign_out():
-        forget_password()
-        state["email"] = ""
-        account_changed()
-        status.config(text=account_text())
-        messagebox.showinfo("Invoice Downloader",
-                            "Signed out. The saved App Password is deleted from this computer.\n"
-                            "To cancel it completely, remove it in your Google Account.")
+    # ---------- sign-in screen ----------
 
-    af = ttk.Frame(tab_rules)
-    ttk.Button(af, text="Save rules", command=lambda: (save_settings(current_settings()),
-                                                       messagebox.showinfo("Invoice Downloader", "Rules saved."))
-               ).pack(side="left")
-    password_btn = ttk.Button(af, text="Change App Password…", command=connect_dialog)
-    password_btn.pack(side="left", padx=8)
-    signout_btn = ttk.Button(af, text="Sign out", command=sign_out)
-    signout_btn.pack(side="left")
-    af.grid(row=6, column=0, columnspan=3, sticky="w", pady=(16, 4))
-    account = ttk.Label(tab_rules, text=account_text(), foreground="gray")
-    account.grid(row=7, column=0, columnspan=3, sticky="w")
+    welcome = ttk.Frame(login_view)
+    welcome.place(relx=0.5, rely=0.5, anchor="center")
+    logo = icon.zoom(max(1, round(px(48) / 32)))
+    brand = ttk.Frame(welcome)
+    brand.grid(row=0, column=0, columnspan=2, pady=(0, px(16)))
+    ttk.Label(brand, image=logo).pack(side="left", padx=(0, px(12)))
+    titles = ttk.Frame(brand)
+    titles.pack(side="left")
+    ttk.Label(titles, text="Invoice Downloader", font="SunValleySubtitleFont").pack(anchor="w")
+    ttk.Label(titles, text="Save invoice attachments from your Gmail", foreground=MUTED).pack(anchor="w")
 
-    # --- Download tab ---
-    top = ttk.Frame(tab_dl)
-    top.pack(fill="x")
+    sign_in_card = ttk.Frame(welcome, style="Card.TFrame", padding=px(22))
+    sign_in_card.grid(row=1, column=0, sticky="nsew", padx=(0, px(8)))
+    ttk.Label(sign_in_card, text="Sign in", font="SunValleyBodyLargeFont").pack(anchor="w", pady=(0, px(12)))
+
+    def signed_in():
+        save_settings(current_settings())
+        show_main()
+
+    login_form, reset_login = credential_form(sign_in_card, "Sign in", signed_in)
+    login_form.pack(fill="x")
+
+    help_card = ttk.Frame(welcome, style="Card.TFrame", padding=px(22))
+    help_card.grid(row=1, column=1, sticky="nsew", padx=(px(8), 0))
+    ttk.Label(help_card, text="Need an App Password?", font="SunValleyBodyLargeFont").pack(anchor="w")
+    ttk.Label(help_card, text="A 16-letter password Google makes for one app.",
+              foreground=MUTED).pack(anchor="w", pady=(0, px(8)))
+
+    def step(title, text, link=None, url=None):
+        ttk.Label(help_card, text=title, style="Strong.TLabel").pack(anchor="w", pady=(px(8), 0))
+        ttk.Label(help_card, text=text, wraplength=px(320)).pack(anchor="w")
+        if link:
+            ttk.Button(help_card, text=link, command=lambda: webbrowser.open(url)).pack(anchor="w", pady=(px(4), 0))
+
+    step("1. Turn on 2-Step Verification", "Skip this if it is already on.",
+         "Open 2-Step Verification", TWO_STEP_URL)
+    step("2. Create the App Password", "Name it Invoice Downloader, then click Create.",
+         "Open App passwords", APP_PASSWORD_URL)
+    step("3. Paste it here", "Copy the 16 letters into the App Password box. Spaces are fine.")
+    ttk.Label(help_card, wraplength=px(320), foreground=MUTED,
+              text="No App passwords page? Google hides it for work or school accounts, Advanced "
+                   "Protection, and sign-in with security keys only.").pack(anchor="w", pady=(px(12), 0))
+    ttk.Label(welcome, text=PRIVACY_NOTE, wraplength=px(700), justify="center",
+              foreground=MUTED).grid(row=2, column=0, columnspan=2, pady=(px(14), 0))
+
+    def show_login(message="", color=DANGER):
+        clear_results()
+        show_view(login_view)
+        reset_login(message, color)
+
+    # ---------- main screen ----------
+
+    header = ttk.Frame(main_view)
+    header.pack(fill="x", pady=(0, px(10)))
+    ttk.Label(header, text="Invoice Downloader", font="SunValleySubtitleFont").pack(side="left")
+    settings_btn = ttk.Menubutton(header, text="Settings  ")
+    settings_btn.pack(side="right")
+    account = ttk.Label(header, foreground=MUTED)
+    account.pack(side="right", padx=px(12))
+
+    filters = ttk.Frame(main_view, style="Card.TFrame", padding=px(14))
+    filters.pack(fill="x")
+    filters.columnconfigure(1, weight=1)
+
+    def filter_row(row, label):
+        ttk.Label(filters, text=label, style="Strong.TLabel").grid(row=row, column=0, sticky="w", padx=(0, px(14)))
+        f = ttk.Frame(filters)
+        f.grid(row=row, column=1, sticky="ew", pady=px(3))
+        return f
+
+    # dates
+    dates = filter_row(0, "Dates")
     today = dt.date.today()
-    ttk.Label(top, text="From").pack(side="left")
-    d_from = DateEntry(top, date_pattern="yyyy-mm-dd", width=12)
-    d_from.set_date(today.replace(day=1))
-    d_from.pack(side="left", padx=4)
-    ttk.Label(top, text="To").pack(side="left", padx=(8, 0))
-    d_to = DateEntry(top, date_pattern="yyyy-mm-dd", width=12)
-    d_to.pack(side="left", padx=4)
+
+    def date_field(label, value, gap):
+        ttk.Label(dates, text=label, foreground=MUTED).pack(side="left", padx=(gap, px(6)))
+        d = DateEntry(dates, date_pattern="yyyy-mm-dd", width=11, font="SunValleyBodyFont",
+                      background=ACCENT, foreground="white", selectbackground=ACCENT,
+                      headersbackground="#f3f3f3", weekendbackground="white")
+        d.set_date(value)
+        d.pack(side="left")
+        return d
+
+    d_from = date_field("From", today.replace(day=1), 0)
+    d_to = date_field("To", today, px(10))
 
     def set_range(first, last):
         d_from.set_date(first)
@@ -505,24 +567,80 @@ def run_app():
         end = today.replace(day=1) - dt.timedelta(days=1)
         set_range(end.replace(day=1), end)
 
-    ttk.Button(top, text="This month", command=lambda: set_range(today.replace(day=1), today)).pack(side="left", padx=4)
-    ttk.Button(top, text="Last month", command=last_month).pack(side="left")
-    search_btn = ttk.Button(top, text="🔍 Search")
-    search_btn.pack(side="left", padx=12)
+    ttk.Button(dates, text="This month",
+               command=lambda: set_range(today.replace(day=1), today)).pack(side="left", padx=(px(12), px(6)))
+    ttk.Button(dates, text="Last month", command=last_month).pack(side="left")
+    search_btn = ttk.Button(dates, text="Search", style="Accent.TButton", width=10)
+    search_btn.pack(side="right")
 
+    # which emails
+    words = filter_row(1, "Subject")
+    words.columnconfigure((0, 3), weight=1, uniform="words")
+    subject = tk.StringVar(value=", ".join(s["keywords"]))
+    ttk.Entry(words, textvariable=subject, font="SunValleyBodyFont", width=10).grid(row=0, column=0, sticky="ew")
+    match = ttk.Combobox(words, values=list(MATCH_CHOICES), state="readonly", width=4, font="SunValleyBodyFont")
+    match.set(next(k for k, v in MATCH_CHOICES.items() if v == s["match"]) if s["match"] in MATCH_CHOICES.values()
+              else "or")
+    match.bind("<<ComboboxSelected>>", lambda _e: match.selection_clear())
+    match.grid(row=0, column=1, padx=px(8))
+    ttk.Label(words, text="Sender", style="Strong.TLabel").grid(row=0, column=2, padx=(0, px(8)))
+    senders = tk.StringVar(value=", ".join(s["senders"]))
+    ttk.Entry(words, textvariable=senders, font="SunValleyBodyFont", width=10).grid(row=0, column=3, sticky="ew")
+    ttk.Label(filters, foreground=MUTED,
+              text="Separate with commas, for example: invoice, hóa đơn  or  @abc.com. An empty box is ignored."
+              ).grid(row=2, column=1, sticky="w")
+
+    # which files
+    types = filter_row(3, "Files")
+    group_vars = {}
+    for g in FILE_GROUPS:
+        group_vars[g] = tk.BooleanVar(value=g in s["groups"])
+        ttk.Checkbutton(types, text=SHORT_NAMES.get(g, g), variable=group_vars[g]).pack(side="left", padx=(0, px(6)))
+    other = tk.StringVar(value=s["other_ext"])
+    ttk.Label(types, text="Other", foreground=MUTED).pack(side="left", padx=(px(6), px(6)))
+    ttk.Entry(types, textvariable=other, font="SunValleyBodyFont", width=8).pack(side="left", fill="x", expand=True)
+
+    def current_settings():
+        return {"email": state["email"], "keywords": split_list(subject.get()), "senders": split_list(senders.get()),
+                "match": MATCH_CHOICES[match.get()], "groups": [g for g, v in group_vars.items() if v.get()],
+                "other_ext": other.get(), "save_root": state["save_root"]}
+
+    # packed from the bottom up, so a small window shrinks the table and never hides the buttons
+    footer = ttk.Frame(main_view)
+    footer.pack(side="bottom", fill="x", pady=(px(8), 0))
+    bottom = ttk.Frame(main_view)
+    bottom.pack(side="bottom", fill="x", pady=(px(10), 0))
+
+    table = ttk.Frame(main_view)
+    table.pack(side="top", fill="both", expand=True, pady=(px(10), 0))
     cols = ("pick", "date", "from", "subject", "files")
-    tree = ttk.Treeview(tab_dl, columns=cols, show="headings", selectmode="none")
-    for c, title, w in zip(cols, ("✔", "Date", "From", "Subject", "Files"), (40, 90, 180, 330, 220)):
-        tree.heading(c, text=title)
-        tree.column(c, width=w, stretch=c in ("subject", "files"), anchor="center" if c == "pick" else "w")
-    tree.tag_configure("done", foreground="gray")
-    sb = ttk.Scrollbar(tab_dl, orient="vertical", command=tree.yview)
+    tree = ttk.Treeview(table, columns=cols, show="headings", selectmode="none", height=3)
+    for c, title, w in zip(cols, ("✔", "Date", "From", "Subject", "Files"), (44, 100, 180, 300, 220)):
+        anchor = "center" if c == "pick" else "w"
+        tree.heading(c, text=title, anchor=anchor)
+        tree.column(c, width=px(w), minwidth=px(40), stretch=c in ("subject", "files"), anchor=anchor)
+    tree.tag_configure("done", foreground="#8a8a8a")
+    sb = ttk.Scrollbar(table, orient="vertical", command=tree.yview)
     tree.configure(yscrollcommand=sb.set)
-    tree.pack(side="top", fill="both", expand=True, pady=8)
+    sb.pack(side="right", fill="y")
+    tree.pack(side="left", fill="both", expand=True)
+    placeholder = ttk.Label(table, foreground=MUTED, justify="center")
+
+    def show_placeholder(text="Pick a date range, then click Search."):
+        if tree.get_children():
+            placeholder.place_forget()
+        else:
+            placeholder.config(text=text)
+            placeholder.place(relx=0.5, rely=0.5, anchor="center")
+
+    def clear_results():
+        tree.delete(*tree.get_children())
+        state["mails"], state["checked"], state["found"] = {}, set(), None
+        show_placeholder()
 
     def set_checked(iid, on):
         (state["checked"].add if on else state["checked"].discard)(iid)
-        tree.set(iid, "pick", "☑" if on else "☐")
+        tree.set(iid, "pick", "✔" if on else "☐")
 
     def toggle(e):
         iid = tree.identify_row(e.y)
@@ -531,29 +649,46 @@ def run_app():
 
     tree.bind("<Button-1>", toggle)
 
-    bottom = ttk.Frame(tab_dl)
-    bottom.pack(fill="x")
     ttk.Button(bottom, text="Select all", command=lambda: [set_checked(i, True) for i in tree.get_children()]
                ).pack(side="left")
     ttk.Button(bottom, text="Select none", command=lambda: [set_checked(i, False) for i in tree.get_children()]
-               ).pack(side="left", padx=4)
-    dl_btn = ttk.Button(bottom, text="⬇ Download selected")
-    dl_btn.pack(side="left", padx=12)
+               ).pack(side="left", padx=px(8))
 
     def open_folder():
-        p = Path(save_root.get())
+        p = Path(state["save_root"])
         p.mkdir(parents=True, exist_ok=True)
         os.startfile(p)
 
-    ttk.Button(bottom, text="📂 Open folder", command=open_folder).pack(side="left")
-    bar = ttk.Progressbar(bottom, length=160)
-    bar.pack(side="right")
-    status = ttk.Label(tab_dl, text="Pick dates and click Search.")
-    status.pack(fill="x", pady=(6, 0))
+    dl_btn = ttk.Button(bottom, text="Download selected", style="Accent.TButton")
+    dl_btn.pack(side="right")
+    ttk.Button(bottom, text="Open folder", command=open_folder).pack(side="right", padx=px(8))
+    folder_label = ttk.Label(bottom, foreground=MUTED)
+    folder_label.pack(side="right", padx=px(4))
+    bar = ttk.Progressbar(footer, length=px(180))  # shown only while working
+    status = ttk.Label(footer, text="Ready.", foreground=MUTED)
+    status.pack(side="left", fill="x", expand=True)
+
+    def show_folder():
+        path = state["save_root"]
+        folder_label.config(text="Saves to " + (path if len(path) <= 40 else "…" + path[-39:]))
+
+    def show_main():
+        account.config(text=state["email"])
+        clear_results()
+        show_folder()
+        status.config(text="Ready.")
+        show_view(main_view)
 
     def busy(on):
-        for b in (search_btn, dl_btn, password_btn, signout_btn):
+        for b in (search_btn, dl_btn, settings_btn):
             b.state(["disabled"] if on else ["!disabled"])
+        if on:
+            bar.config(mode="indeterminate")
+            bar.pack(side="right", before=status)
+            bar.start(12)
+        else:
+            bar.stop()
+            bar.pack_forget()
 
     def worker(job):
         address = state["email"]
@@ -565,6 +700,8 @@ def run_app():
                 imap = connect(address, keyring.get_password(KEYRING_SERVICE, address))
                 open_all_mail(imap)
                 job(imap)
+            except LoginError as e:  # e.g. the App Password was revoked
+                ui(show_login, friendly(e))
             except Exception as e:
                 ui(messagebox.showerror, "Invoice Downloader", friendly(e))
                 ui(status.config, text="Stopped.")
@@ -576,8 +713,8 @@ def run_app():
         threading.Thread(target=run, daemon=True).start()
 
     def show_results(mails, unreadable, done_ids):
-        tree.delete(*tree.get_children())
-        state["mails"], state["checked"] = {}, set()
+        clear_results()
+        state["found"] = (mails, unreadable)
         for m in mails:
             done = m["id"] in done_ids
             tree.insert("", "end", iid=m["id"], tags=("done",) if done else (),
@@ -585,6 +722,7 @@ def run_app():
                                 ", ".join(m["files"])))
             state["mails"][m["id"]] = m
             set_checked(m["id"], not done)
+        show_placeholder("No emails with matching files. Try a wider date range or fewer filters.")
         new = len(mails) - sum(m["id"] in done_ids for m in mails)
         skipped = f" {unreadable} emails could not be read." if unreadable else ""
         status.config(text=f"Found {len(mails)} emails ({new} new).{skipped} Tick the ones you want and click Download.")
@@ -592,12 +730,12 @@ def run_app():
     def on_search():
         cur = current_settings()
         if not extensions(cur):
-            return messagebox.showwarning("Invoice Downloader", "Tick at least one file type under Rules & Settings.")
+            return messagebox.showwarning("Invoice Downloader", "Tick at least one file type.")
         if d_from.get_date() > d_to.get_date():
             return messagebox.showwarning("Invoice Downloader", "The From date is after the To date.")
         save_settings(cur)
         if not saved_password():
-            return connect_dialog(then=on_search)
+            return show_login("Sign in again to continue.")
         query, exts, root_dir = build_query(cur, d_from.get_date(), d_to.get_date()), extensions(cur), Path(cur["save_root"])
 
         def job(imap):
@@ -611,12 +749,13 @@ def run_app():
         if not picked:
             return messagebox.showinfo("Invoice Downloader", "Nothing ticked. Click a row to tick it.")
         if not saved_password():
-            return connect_dialog(then=on_download)
-        root_dir = Path(save_root.get())
+            return show_login("Sign in again to continue.")
+        root_dir = Path(state["save_root"])
 
         def job(imap):
             total, saved = 0, []
-            ui(bar.config, maximum=len(picked), value=0)
+            ui(bar.stop)
+            ui(bar.config, mode="determinate", maximum=len(picked), value=0)
             for i, m in enumerate(picked, 1):
                 ui(status.config, text=f"Downloading {i} of {len(picked)} emails…")
                 count = download(imap, m, root_dir)
@@ -632,7 +771,78 @@ def run_app():
 
     search_btn.config(command=on_search)
     dl_btn.config(command=on_download)
+
+    # ---------- Settings menu ----------
+
+    def change_folder():
+        chosen = filedialog.askdirectory(title="Save files to", initialdir=state["save_root"])
+        if not chosen:
+            return
+        state["save_root"] = str(Path(chosen))
+        save_settings(current_settings())
+        show_folder()
+        if state["found"]:  # "already downloaded" depends on the folder's list
+            show_results(*state["found"], read_index(Path(state["save_root"])))
+        else:
+            status.config(text=f"Files will be saved to {state['save_root']}")
+
+    def change_password():
+        win = tk.Toplevel(root)
+        win.title("Change App Password")
+        win.transient(root)
+        win.resizable(False, False)
+        f = ttk.Frame(win, padding=px(24))
+        f.pack(fill="both", expand=True)
+
+        def updated():
+            win.destroy()
+            save_settings(current_settings())
+            account.config(text=state["email"])
+            clear_results()  # they may belong to another account
+            status.config(text="App Password updated.")
+
+        form, reset = credential_form(f, "Save", updated)
+        form.pack(fill="x")
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=(px(6), 0))
+        ttk.Button(row, text="Create an App Password…",
+                   command=lambda: webbrowser.open(APP_PASSWORD_URL)).pack(side="left")
+        ttk.Button(row, text="Cancel", command=win.destroy).pack(side="right")
+        win.bind("<Escape>", lambda _e: win.destroy())
+        win.update_idletasks()  # now its size is known, so it can be centred on the main window
+        win.geometry(f"+{root.winfo_rootx() + (root.winfo_width() - win.winfo_reqwidth()) // 2}"
+                     f"+{root.winfo_rooty() + px(60)}")
+        win.grab_set()
+        reset()
+
+    def sign_out():
+        if not messagebox.askyesno("Sign out", f"Sign out of {state['email']}?\n\n"
+                                               "The saved App Password is deleted from this computer."):
+            return
+        forget_password(state["email"])
+        state["email"] = ""
+        save_settings(current_settings())
+        show_login("Signed out. To cancel the App Password completely, remove it in your Google Account.", MUTED)
+
+    menu = tk.Menu(settings_btn, tearoff=False)
+    menu.add_command(label="Save folder…", command=change_folder)
+    menu.add_command(label="Change App Password…", command=change_password)
+    menu.add_separator()
+    menu.add_command(label="Sign out", command=sign_out)
+    settings_btn["menu"] = menu
+
     root.protocol("WM_DELETE_WINDOW", lambda: (save_settings(current_settings()), root.destroy()))
+    # a saved App Password goes straight to the main screen
+    try:
+        signed_in_before = bool(saved_password())
+    except Exception as e:
+        signed_in_before = False
+        root.after(0, show_login, f"Could not read Windows Credential Manager: {e}")
+    if signed_in_before:
+        show_main()
+    else:
+        show_login()
+    root.deiconify()
     root.mainloop()
 
 
@@ -640,6 +850,7 @@ def selftest():
     import tempfile
     s = {**DEFAULTS, "keywords": ["invoice", 'hóa "đơn'], "senders": ["@abc.com", "x@y.com"],
          "groups": ["PDF", "Word"], "other_ext": ".TXT, json"}
+    assert split_list(" invoice, hóa đơn;receipt\n,") == ["invoice", "hóa đơn", "receipt"]
     d = dt.date(2026, 10, 1)
     q = build_query(s, d, d)
     start = int(dt.datetime(2026, 10, 1).timestamp())

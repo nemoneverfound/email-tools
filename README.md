@@ -10,9 +10,9 @@ No coding or installation needed: it's a single `.exe` file.
 
 1. **Download** `InvoiceDownloader.exe` from the [Releases page](https://github.com/dungnd19/email-tools/releases/latest).
 2. **Create an App Password (one time, a few minutes)**: follow [docs/SETUP_APP_PASSWORD.md](docs/SETUP_APP_PASSWORD.md). You end up with 16 letters from Google.
-3. **Use it**: double-click `InvoiceDownloader.exe` → pick **From** and **To** dates → **Search** → **Download selected** → **Open folder**.
+3. **Use it**: double-click `InvoiceDownloader.exe` → **Sign in** → pick **From** and **To** dates → **Search** → **Download selected** → **Open folder**.
 
-The first time you click Search, the app asks for your Gmail address and the App Password. After that it remembers you.
+The sign-in screen asks for your Gmail address and the App Password, and shows how to create one. After that the app remembers you.
 
 ## Where are my files?
 
@@ -26,11 +26,11 @@ Documents\Invoices\
 
 - One folder per month. Each file name starts with the email date and the sender's company.
 - Emails you've already downloaded show up grey and are not ticked, so you never get duplicates.
-- You can change the folder under **Rules & Settings → Save files to**.
+- You can change the folder under **Settings → Save folder…**.
 
 ## Choosing which emails count as invoices
 
-Open the **Rules & Settings** tab. You can set:
+The filters sit at the top of the main screen. You can set:
 - words the **subject** must contain (e.g. `invoice`, `hóa đơn`)
 - **senders** (e.g. `billing@abc.com` or a whole company `@abc.com`)
 - which **file types** to save (PDF, XML, Excel, Word, PowerPoint, ZIP, images, or your own)

@@ -23,17 +23,16 @@ Already on? Go to step 2.
 
 1. Double-click **InvoiceDownloader.exe**.
    - If Windows says *"Windows protected your PC"*, click **More info** → **Run anyway**. (The app isn't signed with a paid certificate.)
-2. Click **🔍 Search**.
-3. Enter your Gmail address, paste the App Password (spaces are fine), and click **Connect**.
+2. On the sign-in screen, enter your Gmail address, paste the App Password (spaces are fine), and click **Sign in**.
 
-✅ *The app shows "Found N emails". Setup is done.*
+✅ *The main screen opens. Setup is done.*
 
 ---
 
 ### Switching to another Gmail account
-**Rules & Settings → Change App Password…**, then enter the other address and its App Password.
+**Settings → Sign out**, then sign in with the other address and its App Password.
 
 ### Changed your Google password?
-Google cancels all App Passwords. Create a new one and enter it under **Rules & Settings → Change App Password…**
+Google cancels all App Passwords. Create a new one. The app returns to the sign-in screen the next time you search, so enter it there.
 
 Stuck? See [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
